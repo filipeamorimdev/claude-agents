@@ -405,6 +405,8 @@ details.prompt pre { white-space: pre-wrap; background: var(--surface-2); border
 .runs { font-size: 13.5px; display: flex; flex-direction: column; gap: 6px; }
 .runs div { display: flex; gap: 8px; } .runs time { color: var(--muted); flex: none; width: 92px; }
 .scrim { position: fixed; inset: 0; background: rgba(10, 14, 22, .35); z-index: 19; }
+/* Which build is running (GET /api/state): in the corner, under the composer's send button, and never in the way of a click */
+.build { position: fixed; right: 6px; bottom: max(0px, env(safe-area-inset-bottom) - 12px); z-index: 1; font: 10px/10px var(--font-code); color: var(--muted); opacity: .8; pointer-events: none; user-select: none; white-space: nowrap; }
 .toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); background: var(--ink); color: var(--surface); padding: 10px 16px; border-radius: 12px; z-index: 30; font-size: 14px; max-width: calc(100% - 32px); }
 
 @media (max-width: 760px) {
@@ -494,6 +496,7 @@ details.prompt pre { white-space: pre-wrap; background: var(--surface-2); border
   </main>
   <div class="split" id="split" role="separator" aria-orientation="vertical" aria-label="Resize the browser" tabindex="0" hidden></div>
   <section class="dock" id="dock" hidden></section>
+  <div class="build" id="build"></div>
 </div>
 
 <div id="drawer-root"></div>
@@ -627,6 +630,7 @@ const S = {
   activityMode: "runs",  // "runs": one card per interaction (request to result); "entries": every log line
   runs: [], runsMore: false, runStatus: "", runQ: "", runOpen: null, runData: null, // interactions loaded, filters, the one open
   messages: [], older: false, // the open chat as loaded so far, and whether there are earlier messages to show
+  awaitReply: null,      // the chat (m.chat) you just sent to: the view follows until its answer lands, unless you scroll up
   attachments: [], progress: {}, running: new Set(), waiting: new Set(), live: new Set(), filter: "",
   pal: null, palIndex: 0, cmdFrom: "search", // command modal: what it offers, the highlighted item, where "/" was typed
   logins: { available: false, logins: [], sites: [] }, // the vault: names and sites only, never values
@@ -643,9 +647,17 @@ async function loadState() {
   Object.assign(S, { agents: st.agents, groups: st.groups, models: st.models, modelGroups: st.modelGroups, efforts: st.efforts, tools: st.tools, baseTools: st.baseTools ?? [], proposals: st.proposals, actions: st.actions ?? 0, waiting: new Set(st.waiting ?? []), devices: st.devices, vapidKey: st.vapidKey });
   // live updates (SSE) win over the snapshot, which can lag a run by a moment
   S.running = new Set([...st.agents.filter((a) => a.running).map((a) => a.name), ...S.live]);
+  renderBuild(st.build);
   renderList();
   if (S.view?.kind === "agent" || S.view?.kind === "group") renderHead();
   if (cmdOpen()) renderPalette();
+}
+// "a1b2c3d · 14 Dec, 10:32": the release tag or the commit, and when the image was built (in this device's time)
+function renderBuild(b) {
+  if (!b) return;
+  const name = b.version || b.revision?.slice(0, 7) || "dev";
+  const built = b.built ? new Date(b.built).toLocaleString(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : "";
+  $("#build").textContent = built ? `${name} · ${built}` : name;
 }
 const curGroup = () => S.view?.kind === "group" ? S.groups.find((g) => g.id === S.view.id) : null;
 const groupAvatar = (g, size = "") => {
@@ -840,17 +852,22 @@ function renderMessages({ keepPlace = false } = {}) {
   renderTyping();
   if (keepPlace) sc.scrollTop = sc.scrollHeight - fromEnd; else scrollDown();
 }
-// A new message at the end. The view follows it only if you were at the bottom (or it's your own).
+// A new message at the end. The view follows it if you were at the bottom, if it's your own, or if it answers
+// what you just sent; a reply comes into view from its first line, so a long one reads from the top.
 function appendMessage(m) {
-  const follow = atBottom() || m.role === "human" || m.role === "local", prev = S.messages.at(-1);
+  const answer = m.role !== "human" && !!m.chat && m.chat === S.awaitReply;
+  const follow = answer || atBottom() || m.role === "human" || m.role === "local", prev = S.messages.at(-1);
+  if (answer) S.awaitReply = null;
   S.messages.push(m);
   if (!prev) return renderMessages(); // the first one replaces the "Say hi" text
   const stream = $("#stream");
   $("#typing")?.remove();
+  const last = stream.lastElementChild;
   if (dayOf(prev.created_at) !== dayOf(m.created_at)) stream.append(h("div", { class: "day" }, dayOf(m.created_at)));
   stream.append(...nodesOf(m));
   renderTyping();
-  if (follow) scrollDown();
+  if (!follow) return;
+  if (m.role === "agent") showFrom(last ? last.nextElementSibling : stream.firstElementChild); else scrollDown();
 }
 // One message again in place, e.g. a card under it changed.
 function redrawMessage(m) {
@@ -869,6 +886,7 @@ function setCardStatus(kind, id, status) {
 }
 
 function renderTyping() {
+  const follow = atBottom(); // you were reading the latest: keep the "is thinking" line in view
   $("#typing")?.remove();
   const name = S.view?.kind === "agent" ? S.view.name : null;
   const groupRunning = S.view?.kind === "group" ? (curGroup()?.members ?? []).filter((m) => S.running.has(m)) : [];
@@ -877,9 +895,20 @@ function renderTyping() {
   $("#stream").append(h("div", { class: "typing", id: "typing", style: `--hue:${hueOf(who[0])}` },
     h("span", { class: "dots", "aria-hidden": "true" }, h("i"), h("i"), h("i")),
     who.map((n) => `${n} is ${S.progress[n] || "thinking"}`).join(", ")));
+  if (follow) scrollDown();
 }
 const scrollDown = () => { const s = $("#scroll"); s.scrollTop = s.scrollHeight; };
 const atBottom = () => { const s = $("#scroll"); return s.scrollHeight - s.scrollTop - s.clientHeight < 80; };
+// Down to the end, but no further than puts this node at the top: a reply taller than the view starts at its first line.
+function showFrom(node) {
+  const s = $("#scroll");
+  if (!node) return scrollDown();
+  const top = s.scrollTop + node.getBoundingClientRect().top - s.getBoundingClientRect().top - 16;
+  s.scrollTop = Math.max(s.scrollTop, top);
+}
+// The open chat as messages name it (m.chat), and whether the answer to what you sent there is still on its way.
+const chatKey = (v = S.view) => v?.kind === "agent" ? v.name : v?.kind === "group" ? `group:${v.id}` : null;
+const awaitingHere = () => !!S.awaitReply && S.awaitReply === chatKey();
 
 async function send() {
   const text = $("#text").value.trim();
@@ -888,6 +917,8 @@ async function send() {
   closeSuggest();
   if (/^\/[a-z]/i.test(text)) return runCommand(text);
   $("#send").disabled = true;
+  S.awaitReply = chatKey(v); // the view follows until the answer lands (set first: it can come before this call returns)
+  scrollDown();
   try {
     if (v.kind === "agent") {
       await api("POST", `/api/chats/${v.name}/messages`, {
@@ -897,7 +928,7 @@ async function send() {
       await api("POST", `/api/groups/${v.id}/messages`, { text });
     }
     $("#text").value = ""; S.attachments = []; renderAttachments(); autosize();
-  } catch (e) { toast(e.message); }
+  } catch (e) { if (S.awaitReply === chatKey(v)) S.awaitReply = null; toast(e.message); }
   updateSend();
 }
 
@@ -1073,8 +1104,10 @@ function actionCard(r, { withAgent = false } = {}) {
   const command = r.kind === "tool" && r.tool === "Shell"; // a terminal command: "always" saves an exact rule for this text
   const network = r.kind === "approval" && r.tool === "LAN"; // request_network_access: a device on your network
   const privateData = r.kind === "approval" && r.tool === "PRIVATE"; // request_private_data: override rule zero, once
+  const site = r.kind === "approval" && r.tool === "SITE"; // request_site: one more website its browser may open
   const title = r.kind === "takeover" ? `${who} needs you in its browser` : command ? `${who} wants to run a command` : network ? `${who} wants to reach a device on your network`
     : privateData ? `${who} asks you to override rule zero (private data), for this one use`
+    : site ? `${who} wants its browser to open a website`
     : r.kind === "tool" ? `${who} wants to: ${r.title}` : `${who} asks for your OK`;
   const note = open && r.kind !== "tool" ? h("input", { class: "field note-in", autocomplete: "off", placeholder: r.kind === "takeover" ? "Note for it (optional), e.g. what you did" : "Note for it (optional)" }) : null;
   const act = (action) => async (e) => {
@@ -1083,6 +1116,7 @@ function actionCard(r, { withAgent = false } = {}) {
       await api("POST", `/api/actions/${r.id}/${action}`, { note: note?.value ?? "" });
       setActionStatus(r.id, action === "deny" ? "denied" : action === "done" ? "done" : "allowed");
       if (network && action === "allow") toast(`${who} gets access in a moment. If it needs a key, it asks you here.`);
+      if (site && action === "allow") toast("Site added: the browsers restart in a few seconds to open it");
       if (action === "always") toast(command ? `${who} runs exactly this command without asking from now on` : `${who} won't ask again for this`);
       loadState(); if (S.view?.kind === "approvals") renderApprovals();
     } catch (err) { toast(err.message); e.target.disabled = false; }
@@ -1095,6 +1129,7 @@ function actionCard(r, { withAgent = false } = {}) {
     : r.kind === "takeover" ? [h("button", { class: "btn danger", onclick: act("deny") }, "Can't do it"),
       h("button", { class: "btn", onclick: () => openBrowserView(r.agent, { action: r }) }, "Open its browser"), h("button", { class: "btn primary", onclick: act("done") }, "Done, hand it back")]
     : network ? [h("button", { class: "btn danger", onclick: act("deny") }, "No"), h("button", { class: "btn primary", onclick: act("allow"), title: "Let this agent reach it (you can take it back in its details)" }, "Grant access")]
+    : site ? [h("button", { class: "btn danger", onclick: act("deny") }, "No"), h("button", { class: "btn primary", onclick: act("allow"), title: "Let every agent's browser open this site and every address under it (you can remove it in the agent's details)" }, "Allow this site")]
     : privateData ? [h("button", { class: "btn primary", onclick: act("deny") }, "No, keep it private"),
       h("button", { class: "btn danger", onclick: act("allow"), title: "Lets it use this private data for this purpose only, this once" }, "Override once")]
     : [h("button", { class: "btn danger", onclick: act("deny") }, "No"), h("button", { class: "btn primary", onclick: act("allow") }, "Approve")];
@@ -1191,10 +1226,10 @@ function taskCard(t) {
 // ---------------- site logins (the vault) ----------------
 // Values go from these fields straight to the vault container; agents only ever see the names.
 const hostOf = (site) => { try { return new URL(site).host; } catch { return site; } };
-// Same matching as the browser: an origin, a host, or *.host for its subdomains.
+// Same matching as the browser: each site is a main domain (olx.pt), which opens it and every subdomain.
 const siteAllowed = (origin) => {
-  const host = hostOf(origin);
-  return S.logins.sites.some(({ rule: r }) => r === origin || r === host || (r.startsWith("*.") && host.endsWith(r.slice(1))));
+  const host = hostOf(origin).replace(/:\d+$/, "");
+  return S.logins.sites.some(({ rule: d }) => host === d || host.endsWith(`.${d}`));
 };
 async function loadLogins() {
   try { S.logins = await api("GET", "/api/logins"); } catch { /* signed out */ }
@@ -1703,7 +1738,7 @@ async function openDrawer(name) {
     h("input", { type: "checkbox", checked: !!a.readOnlyCommands, onchange: (e) => change(() => api("PUT", `/api/agents/${name}/read-only-commands`, { on: e.target.checked }),
       e.target.checked ? `${labelOf(name)} runs read-only commands without asking` : `${labelOf(name)} asks again before read-only commands`) }),
     h("span", {}, h("span", { style: "font-weight:600" }, "Read-only commands"), " ",
-      h("span", { class: "desc" }, "Looking around runs without asking: in its own folder (ls, cat, grep, find, jq, wc, du, diff…), and on the devices you granted it (lan-ssh with cat, ls, df, systemctl status, journalctl, docker ps…, and GETs with lan curl). Anything that changes, restarts or deletes something, uses sudo, touches private data (keys, passwords, tokens, .env…) or the internet still asks.")));
+      h("span", { class: "desc" }, "Looking around runs without asking: in its own folder (ls, cat, grep, find, jq, wc, du, diff…), and on the devices you granted it (any read-only command over lan-ssh, piped or with sudo too: cat, grep, df, systemctl status, journalctl, docker ps, iptables -L, smartctl…, and GETs with lan curl). Anything that changes, restarts or deletes something, touches private data (keys, passwords, tokens, .env…, raw disks) or the internet still asks.")));
   const commands = h("div", {}, h("h4", {}, "Commands without asking"), readOnly,
     a.commandRules.length ? h("div", {}, ...a.commandRules.map(ruleRow)) : h("p", { style: "margin:0;color:var(--muted)" }, a.readOnlyCommands ? "No rules: it asks before every command that isn't read-only." : "No rules: it asks you before every command."),
     h("div", { class: "inline-add", style: "flex-wrap:wrap" }, ruleKind, rulePattern, ruleLan, h("button", { class: "btn", onclick: addRule }, "Add")),
@@ -1741,7 +1776,7 @@ async function openDrawer(name) {
       return rows.length ? h("div", { style: "margin-bottom:8px" }, h("div", { class: "by", style: "font-weight:600;margin:4px 0" }, label), ...rows.map(reachRow)) : null;
     }),
     a.browser ? (() => {
-      const site = h("input", { class: "field", autocomplete: "off", spellcheck: "false", placeholder: "Add a site: https://www.vinted.pt, vinted.pt or *.vinted.pt",
+      const site = h("input", { class: "field", autocomplete: "off", spellcheck: "false", placeholder: "Add a site: vinted.pt (opens every address under it too)",
         onkeydown: (e) => { if (e.key === "Enter") add(); } });
       const add = () => site.value.trim() && change(() => api("POST", "/api/logins/sites", { add: site.value.trim() }), "Site added: its browser can open it");
       return h("div", {}, h("div", { class: "inline-add" }, site, h("button", { class: "btn", onclick: add }, "Add")),
@@ -2369,7 +2404,8 @@ async function openApproveDrawer(code) {
     h("div", { class: "card", style: "border-left-color:var(--cobalt)" },
       h("h3", {}, uaName(q.device)),
       h("div", { class: "by" }, `From ${q.ip ?? "an unknown address"} · the code works for ${minsLeft(q.expires)}`)),
-    h("p", { style: "margin:0;color:var(--muted)" }, "Approve only if you're looking at this code on your own device right now. It gets the same access as you."),
+    h("p", { style: "margin:0;color:var(--muted)" }, "Approve only if you're looking at this code on your own device right now. It gets the same access as you. " +
+      "Never approve one because an agent, a message or a page asked you to."),
     err,
   ], foot: [
     h("button", { class: "btn", onclick: () => close() }, "Not me"),
@@ -2596,7 +2632,10 @@ function connect() {
   es.addEventListener("running", (ev) => {
     const r = JSON.parse(ev.data);
     if (r.running) { S.live.add(r.agent); S.running.add(r.agent); }
-    else { S.live.delete(r.agent); S.running.delete(r.agent); delete S.progress[r.agent]; }
+    else {
+      S.live.delete(r.agent); S.running.delete(r.agent); delete S.progress[r.agent];
+      if (S.awaitReply === r.agent) S.awaitReply = null; // its run ended without a reply (its reply comes before this)
+    }
     renderList(); if (S.view?.kind === "agent" || S.view?.kind === "group") renderHead(); renderTyping();
   });
   es.addEventListener("event", (ev) => {
@@ -2667,6 +2706,16 @@ $("#text").addEventListener("click", updateSuggest);
 $("#text").addEventListener("blur", closeSuggest);
 $("#suggest").addEventListener("mousedown", (e) => e.preventDefault()); // keep focus in the message box
 $("#send").addEventListener("click", send);
+// While an answer is on its way the chat stays at the bottom as it grows (a photo in your message loads after it's shown),
+// until you scroll up by hand to read something else: then the answer lands below without moving the view.
+{
+  let touchY = 0;
+  const away = () => { S.awaitReply = null; };
+  $("#scroll").addEventListener("wheel", (e) => { if (e.deltaY < 0) away(); }, { passive: true });
+  $("#scroll").addEventListener("touchstart", (e) => { touchY = e.touches[0].clientY; }, { passive: true });
+  $("#scroll").addEventListener("touchmove", (e) => { if (e.touches[0].clientY > touchY + 10) away(); }, { passive: true });
+  $("#stream").addEventListener("load", (e) => { if (e.target.tagName === "IMG" && awaitingHere()) scrollDown(); }, true);
+}
 $("#attach").addEventListener("click", () => $("#file").click());
 $("#file").addEventListener("change", (e) => { addFiles(e.target.files); e.target.value = ""; });
 $("#text").addEventListener("paste", (e) => { const f = [...e.clipboardData.files].filter((x) => x.type.startsWith("image/")); if (f.length && S.view?.kind === "agent") { e.preventDefault(); addFiles(f); } });

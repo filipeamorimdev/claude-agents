@@ -1,0 +1,8 @@
+{
+  "name": "claude-agents-browser",
+  "private": true,
+  "description": "The agents' browser: the Playwright MCP server (browser/Dockerfile). Bump the version on purpose: the guard's tool filtering depends on its tool names.",
+  "dependencies": {
+    "@playwright/mcp": "0.0.83"
+  }
+}

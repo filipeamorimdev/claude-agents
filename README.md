@@ -110,6 +110,8 @@ docker compose up -d
   support file locks between processes, so with the database in `DATA_DIR` the app and `agents`
   commands would lose each other's changes. [`compose.mac.yaml`](compose.mac.yaml) keeps the agents'
   data in a Docker volume instead (Docker Desktop → Volumes); `DATA_DIR/config` stays a normal folder.
+  It also lets the command sandbox keep each command to its own agent's folder, which it can't do on a
+  shared folder.
 - To test a checkout next to an install, use [`compose.dev.yaml`](compose.dev.yaml): its own container
   names (`claude-agents-<name>`, from `COMPOSE_PROJECT_NAME`) and images, with its own `UI_PORT`, `AGENTS_SUBNET` and `DATA_DIR`.
 
@@ -160,11 +162,15 @@ Open `http://<server-ip>:8090` and sign in.
   Activity as *Auto-approved by rule #N*. Agents can't
   add rules. **Read-only commands** (a switch in the same place, off by default): commands that only read inside
   the agent's own folder (`ls`, `cat`, `grep`, `rg`, `find`, `jq`, `wc`, `du`, `diff`, `sort`…, alone or piped) run
-  without asking, with no network. So do reads on the devices you granted it: one plain read-only command over ssh
-  (`lan-ssh pi df -h`, `cat`, `ls`, `systemctl status`, `journalctl`, `docker ps`, `ip addr`…) and GETs with
-  `lan curl -s http://<device>/...`; the gateway still lets it reach only those devices. Anything that writes,
-  deletes, restarts or changes something (here or on a device), uses `--sudo`, names private data (keys, passwords,
-  tokens, `.env`, `.ssh`, `shadow`…), uses the internet, looks outside its folder (`..`, `~`, other paths), or can
+  without asking, with no network. So does any read-only command on the devices you granted it, over ssh, as root
+  with `--sudo` too: one
+  (`lan-ssh pi df -h`, `cat`, `grep`, `ps`, `systemctl status`, `journalctl`, `docker ps`/`logs`, `ip addr`,
+  `iptables -L`, `sysctl`, `smartctl -a`, `kubectl get`…) or a pipeline of them quoted as one remote command
+  (`lan-ssh pi 'journalctl -u nginx | grep -i error | tail -n 20'`), and GETs with `lan curl -s http://<device>/...`;
+  the gateway still lets it reach only those devices. Anything that writes, deletes, restarts or changes something
+  (here or on a device: `systemctl restart`, `sysctl -w`, `iptables -F`…), chains or redirects on the device
+  (`;` `&&` `>` `$`), names private data (keys, passwords, tokens, `.env`, `.ssh`, `shadow`…), opens a raw disk,
+  `/dev/watchdog` or a process's `/proc/<pid>/fd`, uses the internet, looks outside its folder (`..`, `~`, other paths), or can
   run other programs (`git`, `sed`, `awk`, `find -exec`, scripts) still asks. CLI: `agents commands <name> read-only on|off`,
   `agents commands <name>`, `agents commands <name> allow [--prefix] [--lan read|full] <command>`,
   `agents commands remove <id>`.
@@ -340,9 +346,12 @@ stores them encrypted (AES-256-GCM) in `DATA_DIR/vault`, which no other containe
   `BROWSER_TIMEZONE` (the stack's `TZ`). Nothing is faked: its graphics are software (SwiftShader), and it's still a
   Playwright browser, so sites that check for that can still tell. `BROWSER_HEADLESS=1` goes back to headless.
 - The browser opens pages only on its sites, listed in the agent's details under *What it can reach* → *In its
-  browser*: `BROWSER_ALLOWED_ORIGINS` plus the ones you add there or allow when saving a login it asked for
-  (`https://www.vinted.pt`, `vinted.pt`, or `*.vinted.pt`), and on the devices on your network you granted it. A page on
-  one of them loads its images, scripts and sign-in frames from anywhere, never from your network.
+  browser*: `BROWSER_ALLOWED_ORIGINS` plus the ones you add there or allow when saving a login it asked for, and on
+  the devices on your network you granted it. Each site is a main domain: `olx.pt` opens `olx.pt` and every address
+  under it (`www.olx.pt`, `auth.olx.pt`, ...); `https://www.olx.pt` or `*.olx.pt` mean the same. A page on one of them
+  loads its images, scripts and sign-in frames from anywhere, never from your network.
+  A page on any other domain, opened directly or through a server redirect, gets a page naming it instead, and the
+  agent asks for that domain with `request_site`: you approve it in the chat.
   Saving a login restarts that agent's browser (a few seconds); saving a site restarts them all.
 - Agents can't run their own code in the browser: a guard in front of the browsers drops Playwright's tools that
   could expose a login (`browser_run_code_unsafe`, `browser_evaluate` and the network log).
@@ -386,7 +395,9 @@ words follow it, so `nvram get 'x; reboot'` still asks you.
 the agent; `lan-ssh --sudo PI_PASSWORD pi apt-get update` then runs the command with sudo there. The gateway types
 the password into sudo's prompt, once and only when sudo asks, so the agent never sees it. It works with a key or a
 vault password for signing in (`-l admin --login PI_PASSWORD --sudo PI_PASSWORD …`). The real root password (`su`)
-isn't supported: if root may sign in over ssh, use `-l root --login ROOT_PASSWORD` instead.
+isn't supported: if root may sign in over ssh, use `-l root --login ROOT_PASSWORD` instead. With *Read-only
+commands* on, a read-only command with `--sudo` (`lan-ssh --sudo PI_PASSWORD pi journalctl -n 50`) runs without
+asking, like any other read: `apt-get update` still waits for your OK.
 
 How it's fenced: only the LAN gateway (`claude-agents-lan`) may leave for your network, and the firewall opens
 it to exactly the IP:port pairs granted to some agent (within seconds of a change, closed again when you take a
@@ -402,11 +413,13 @@ on each host that runs only approved commands, still to come.
 
 - Use the chat on your home network or through a VPN. Don't expose it to the internet (only `/hooks/`
   if you use [webhooks](#webhooks)).
-- Agents can't reach your LAN and only see their own folder. Claude agents get a shell only if you
-  grant Bash; OpenAI agents run sandboxed commands (see [Use your ChatGPT plan](#use-your-chatgpt-plan)).
+- Agents can't reach your LAN and only see their own folder. Claude agents run commands only in the command
+  sandbox, each one after your OK (or a command rule you set); granting **Bash** lets an agent run any command
+  there without asking, still without your network. OpenAI agents also run sandboxed commands (see
+  [Use your ChatGPT plan](#use-your-chatgpt-plan)).
   To let an agent reach a device, ask it in the chat ([Home network](#home-network)).
   `FIREWALL_ALLOW=192.168.1.50:8123` is only for connectors in `config/mcp-servers.mjs` (e.g. a Home Assistant
-  MCP server), and isn't per agent: any agent with WebFetch or Bash, or on an OpenAI model, could reach it too.
+  MCP server), and isn't per agent: any agent with WebFetch, or on an OpenAI model, could reach it too.
   WebFetch itself never opens addresses on your network.
 - Agents and MCP servers are configured in `DATA_DIR/config/` (created on first start).
   A variable an MCP server needs (like `HA_TOKEN`) must also be listed in `compose.yaml`.
@@ -416,12 +429,19 @@ on each host that runs only approved commands, still to come.
 - Logs: `docker logs -f claude-agents`. Check the safeguards: `sudo bash scripts/verify.sh`.
   Each run also keeps its raw log in `DATA_DIR/agents/logs/<agent>/`. Those files and the Activity log
   are kept until you purge them (see Activity above); chats and runs stay in the database.
-  An agent you gave **Bash** on a Claude model runs commands as the app's user, so the fence around the
-  log files and the database is not enforced by the system for it (OpenAI models run commands in a
-  sandbox that hides both). Grant Bash only to agents you'd trust with the server's data.
+  **Bash** never runs in the app's container (where the control key and the database are): an agent you
+  granted it runs its commands in the command sandbox, like everyone else's, just without asking.
 - The command sandbox has what the app's image has (sh, node, npm, curl, jq, dig, ping, nc, ssh) and no way
-  to install system packages. All agents' workspace folders are mounted in it, so an approved command can read
-  another agent's files. It can't reach other machines itself: only through the LAN gateway, to devices you granted.
+  to install system packages. Each command can write only its own agent's folder and can't read the others'
+  (the kernel's Landlock, Linux 5.13 and later; the sandbox's log says if it's missing, or if the folders are on
+  Docker Desktop's shared folders, where it can't hold: on a Mac use `compose.mac.yaml`), and starts with an
+  empty home folder: keep what must last in the agent's folder. It can't reach other machines itself: only
+  through the LAN gateway, to devices you granted.
+- The agents' browsers run with Chromium's own sandbox, which needs user namespaces: the browser service gets
+  `BROWSER_SECCOMP=unconfined` for that (Docker's default seccomp profile blocks them). On a host that restricts
+  them (Ubuntu 23.10+ with AppArmor's userns restriction), the browser's log says it runs without the sandbox.
+  A saved login is typed only into fields on its own site, and pages can't open anything on your network or
+  the stack's, even through a name that resolves there.
 - Changing `UI_PASSWORD` signs every browser out, and **Sign out** ends that session on the server too.
 - A device can sign in without the password with a QR code. On the sign-in screen, **Sign in with a QR code**
   shows a code: scan it with a signed-in phone and tap **Approve**. On a signed-in device, **Sign in another

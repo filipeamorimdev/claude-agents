@@ -338,7 +338,7 @@ B=0; [ "$(getv COMPOSE_PROFILES)" = browser ] && B=1
 if [ -n "$OPT_BROWSER" ]; then B=$OPT_BROWSER
 elif yesno "Enable the browser agent (signs in to websites, ~1 GB RAM)?" "$( [ "$B" = 1 ] && echo y || echo n )"; then B=1; else B=0; fi
 setv COMPOSE_PROFILES "$( [ "$B" = 1 ] && echo browser )"
-O=$(getv BROWSER_ALLOWED_ORIGINS); O=${O:-https://www.olx.pt}
+O=$(getv BROWSER_ALLOWED_ORIGINS); O=${O:-olx.pt}
 [ "$B" = 1 ] && ask O "Websites the browser may open (separate with ;)" "$O"
 clean BROWSER_ALLOWED_ORIGINS "$O"; setv BROWSER_ALLOWED_ORIGINS "$O"
 

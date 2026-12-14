@@ -38,10 +38,11 @@
 #   encrypted in DATA_DIR/vault, which only the vault container mounts. Sites can be added there too.
 #   BROWSER_SECRETS           optional extra logins as NAME=value pairs separated by ";",
 #                             e.g. "OLX_EMAIL=me@example.com;OLX_PASSWORD=..."
-#   BROWSER_ALLOWED_ORIGINS (https://www.olx.pt)     websites it may open pages on, separated by ";"
+#   BROWSER_ALLOWED_ORIGINS (olx.pt)                 domains it may open pages on (and their subdomains), separated by ";"
 #                             (their pages load images and scripts from anywhere, never your LAN)
 #   BROWSER_LOCALE (pt-PT)    the browsers' language; BROWSER_TIMEZONE (TZ, else Europe/Lisbon) their timezone
 #   BROWSER_SCREEN (1366x768) each browser's virtual screen (it runs headed on it); BROWSER_HEADLESS=1 for headless
+#   BROWSER_SECCOMP (unconfined) lets Chromium start its own sandbox (it needs user namespaces); "builtin" turns it off
 #
 # Agent and MCP server config lives in DATA_DIR/config (created with defaults on first start).
 # For https (phones need it for push notifications) put cert.pem and key.pem in DATA_DIR/config/tls.
@@ -116,6 +117,8 @@ services:
       DISABLE_AUTOUPDATER: "1"
       UI_PASSWORD: ${UI_PASSWORD:?set UI_PASSWORD (the chat UI login)}
       UI_PORT: "8090"
+      # The stack's own networks: the chat refuses requests from the other containers on them (the sandbox, the browsers)
+      STACK_SUBNETS: ${AGENTS_SUBNET:-172.30.0.0/24},${SHELL_SUBNET:-172.30.1.0/24}
       # Variables used in config/mcp-servers.mjs must be listed here to reach the container.
       HA_TOKEN: ${HA_TOKEN:-}
     ports:
@@ -149,6 +152,9 @@ services:
   # control key: no database, no logs, no config, no vault, none of the variables above. It shares its own network
   # only with the app and the LAN gateway (the vault and the browsers aren't on it), and the firewall keeps it away
   # from your LAN and this host, without the FIREWALL_ALLOW exceptions. Its way to your LAN is the gateway, per command.
+  # Each command can write only its own agent's folder and can't read the others' (the kernel's Landlock, which needs
+  # no capability and nothing more from seccomp; not on Docker Desktop's shared folders: on a Mac, compose.mac.yaml),
+  # and starts with an empty HOME.
   shell:
     image: ${AGENTS_IMAGE:-ghcr.io/filipeamorimdev/claude-agents:latest}
     container_name: claude-agents-shell
@@ -257,7 +263,7 @@ services:
     environment:
       TZ: ${TZ:-UTC}
       BROWSER_SECRETS: ${BROWSER_SECRETS:-}
-      BROWSER_ALLOWED_ORIGINS: ${BROWSER_ALLOWED_ORIGINS:-https://www.olx.pt}
+      BROWSER_ALLOWED_ORIGINS: ${BROWSER_ALLOWED_ORIGINS:-olx.pt}
     volumes:
       - ${DATA_DIR}/vault:/vault
       - browser-logins:/run/browser-secrets
@@ -297,7 +303,7 @@ services:
       vault: { condition: service_healthy }
     environment:
       HOME: /tmp
-      BROWSER_ALLOWED_ORIGINS: ${BROWSER_ALLOWED_ORIGINS:-https://www.olx.pt}
+      BROWSER_ALLOWED_ORIGINS: ${BROWSER_ALLOWED_ORIGINS:-olx.pt}
       # Its language and timezone, as a person here would have, and a full (headed) browser on a virtual screen
       BROWSER_LOCALE: ${BROWSER_LOCALE:-pt-PT}
       BROWSER_TIMEZONE: ${BROWSER_TIMEZONE:-${TZ:-Europe/Lisbon}}
@@ -337,8 +343,6 @@ services:
       - --headless   # dropped by the guard when the image has a virtual screen (Xvfb): then it runs headed
       - --browser=chromium
       - --executable-path=/usr/lib/chromium/chromium   # Debian's Chromium, not Playwright's Chrome for Testing
-      - --no-sandbox
-      - --allowed-hosts=*
       - --shared-browser-context   # an agent's sessions share its browser: a profile can't be opened twice
     volumes:
       - browser-logins:/run/browser-secrets:ro
@@ -347,6 +351,12 @@ services:
       - ${DATA_DIR}/browsers/profiles:/profiles
       - ${DATA_DIR}/browsers/shots:/shots
     <<: *hardening
+    # Chromium's own sandbox (each page's renderer jailed in namespaces, with a syscall filter far stricter than Docker's)
+    # needs user namespaces, which Docker's default seccomp profile blocks. "builtin" keeps Docker's profile and runs the
+    # browsers without Chromium's sandbox (the guard says so in its log).
+    security_opt:
+      - no-new-privileges:true
+      - seccomp=${BROWSER_SECCOMP:-unconfined}
     networks:
       agents:
         # Its old name: config/mcp-servers.mjs files made before the rename still point at http://browser-admaster:8931

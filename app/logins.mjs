@@ -12,6 +12,7 @@ export const AGENT_HEADER = "X-Agent";
 export const MAX_LOGIN_VALUE = 4096;
 import { deviceOf } from "./address.mjs";
 import { signer } from "./control.mjs";
+import { domainOf, onDomain } from "./browser/domains.cjs";
 export { deviceOf };
 export { parseAddress } from "./address.mjs";
 const HOST_RE = /^(\*\.)?([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$/;
@@ -37,21 +38,16 @@ export function loginSite(site) {
 }
 
 /**
- * A site the browser may open, as Playwright's --allowed-origins takes it: an origin ("https://www.olx.pt"),
- * a host ("vinted.pt") or every subdomain ("*.vinted.net"). Null when it isn't one. Never a bare name or
- * an IP, so the browser can't be pointed at the internal network (vault, browser, app).
+ * A site the browser may open, as the main domain it stands for: "https://www.olx.pt", "auth.olx.pt", "*.olx.pt" and
+ * "olx.pt" are all "olx.pt", which opens olx.pt and every subdomain (app/browser/domains.cjs). Null when it isn't one:
+ * never a bare name, an IP or a public suffix, so the browser can't be pointed at the internal network (vault, browser, app).
  */
-export function siteRule(site) {
-  const s = String(site ?? "").trim().toLowerCase().replace(/\/+$/, "");
-  if (/^https?:\/\//.test(s)) return originOf(s);
-  if (/:\d{1,5}$/.test(s)) return originOf(s); // "shop.example:8443" -> https://shop.example:8443
-  return HOST_RE.test(s) ? s : null;
-}
+export const siteRule = (site) => domainOf(site);
 
-/** Whether a rule list lets the browser open an origin (the same matching Playwright does). */
+/** Whether a rule list lets the browser open an origin: its host is on one of their domains (the same matching as app/browser/navigation.cjs). */
 export function siteAllowed(origin, rules) {
   const host = (() => { try { return new URL(origin).hostname; } catch { return ""; } })();
-  return rules.some((r) => r === origin || r === host || (r.startsWith("*.") && host.endsWith(r.slice(1))));
+  return onDomain(host, rules.map(domainOf).filter(Boolean));
 }
 
 /** Agents with a browser that fills in vault logins: the registry flag `logins`, the "browser" server by default. */

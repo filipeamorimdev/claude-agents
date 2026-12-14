@@ -232,7 +232,7 @@ export async function notifyAction(store, { agent, kind, tool, title }, log) {
   if (!devices.length) return;
   const name = store.get(agent)?.displayName || agent;
   const data = {
-    title: kind === "takeover" ? `${name} needs you in its browser` : tool === "LAN" ? `${name} wants to reach a device on your network` : tool === "PRIVATE" ? `${name} asks to use private data (rule zero)` : tool === "LAN_KEY" ? `${name} needs a key for a device on your network` : `${name} is waiting for your OK`,
+    title: kind === "takeover" ? `${name} needs you in its browser` : tool === "LAN" ? `${name} wants to reach a device on your network` : tool === "PRIVATE" ? `${name} asks to use private data (rule zero)` : tool === "LAN_KEY" ? `${name} needs a key for a device on your network` : tool === "SITE" ? `${name} wants its browser to open a website` : `${name} is waiting for your OK`,
     body: String(title ?? "").slice(0, 1500), url: `/#agent=${agent}`, tag: `action-${agent}`,
   };
   await Promise.all(devices.map(async (d) => {

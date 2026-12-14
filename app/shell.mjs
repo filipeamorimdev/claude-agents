@@ -17,7 +17,14 @@
 //     gateway (lan.mjs) with a token for that one command, and `lan <command>` uses it. The gateway lets it reach
 //     only that agent's targets; the token dies when the command ends
 //   - one command at a time; when it ends (or its time is up) everything it started is killed, so nothing
-//     keeps running in the background
+//     keeps running in the background, and /tmp is emptied
+//   - each command can write only its own agent's folder (and /tmp), and can't read the other agents' folders, trace
+//     or signal this server: the kernel's Landlock, applied by bin/sandbox-exec before the command starts. Without
+//     Landlock (an old kernel), or where its rules don't hold (Docker Desktop's shared folders: on a Mac,
+//     compose.mac.yaml), it says so in its log, and commands still get the rest
+//   - each command gets a fresh, empty HOME and TMPDIR: nothing one command (or another agent's) leaves in ~ (a
+//     ~/.curlrc, ~/.ssh/config) changes what the next one does. Only ssh's known_hosts carries over, per agent,
+//     kept by this server
 // What a command prints goes back to the app, which writes the log. Nothing here can touch that log.
 //
 // Also the client the app uses to reach it (shellClient).
@@ -25,7 +32,8 @@
 import http from "node:http";
 import dns from "node:dns/promises";
 import { spawn } from "node:child_process";
-import { readdirSync, existsSync, mkdirSync } from "node:fs";
+import { readdirSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { signer, verifier } from "./control.mjs";
@@ -60,10 +68,50 @@ export function shellClient(url = process.env.SHELL_URL || "http://shell:8933") 
 
 // ---------- the server (only when run as the container's command) ----------
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const ROOT = process.env.SHELL_WORKSPACES || "/workspaces";
+  const ROOT = process.env.SHELL_WORKSPACES || "/workspaces"; // a top-level folder (sandbox-exec hides it, but for each command's own)
   const PORT = Number(process.env.SHELL_PORT || 8933);
   const CALLER = process.env.SHELL_CALLER || "claude-agents"; // the app's name on the shared network
   const log = (msg) => console.log(`${new Date().toISOString()} [shell] ${msg}`);
+  const SANDBOX_EXEC = process.env.SHELL_SANDBOX_EXEC || "/usr/local/bin/sandbox-exec";
+  /**
+   * Whether each command can be kept to its own agent's folder: the kernel has Landlock, and its rules hold on the
+   * workspaces' filesystem. They don't on Docker Desktop's shared folders (a Mac folder as DATA_DIR, without
+   * compose.mac.yaml): there a command couldn't even read its own folder. So this tries it: in a folder of its own, a
+   * command must write and read a file, and must not read the folder next to it.
+   */
+  const isolated = (() => {
+    const no = (why) => {
+      log(`WARNING: commands are NOT kept to their own agent's folder: ${why}. A command could read or change another agent's files.`);
+      return false;
+    };
+    const first = (e) => String(e.stderr || e.stdout || e.message).trim().split("\n")[0];
+    if (!/^\/[^/]+$/.test(ROOT)) return no(`SHELL_WORKSPACES must be a top-level folder, not ${ROOT}`);
+    let abi, probe;
+    try { abi = execFileSync(SANDBOX_EXEC, ["--check"], { encoding: "utf8", timeout: 5000 }).trim(); }
+    catch (e) { return no(`${first(e)}. It needs a kernel with Landlock (Linux 5.13+, enabled in its LSM list)`); }
+    try { // a name no agent can have (AGENT_NAME_RE), removed right after
+      probe = mkdtempSync(path.join(ROOT, ".sandbox-check-"));
+      mkdirSync(path.join(probe, "own"));
+      writeFileSync(path.join(probe, "other"), "not yours");
+    } catch (e) { if (probe) rmSync(probe, { recursive: true, force: true }); return no(`couldn't try it in ${ROOT}: ${e.message}`); }
+    try {
+      const out = execFileSync(SANDBOX_EXEC, [ROOT, path.join(probe, "own"), "--", "/bin/sh", "-c", "echo ok > f && cat f && ! cat ../other 2>/dev/null"],
+        { cwd: path.join(probe, "own"), encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "pipe"] });
+      if (out.trim() !== "ok") throw new Error(`it printed ${JSON.stringify(out.slice(0, 100))}`);
+    } catch (e) {
+      return no(`Landlock ${abi} doesn't hold on the workspaces' filesystem (${first(e)}). Docker Desktop's shared folders are like that: ` +
+        "on a Mac use compose.mac.yaml, which keeps them in a Docker volume");
+    } finally { rmSync(probe, { recursive: true, force: true }); }
+    log(`each command is kept to its own agent's folder (Landlock ${abi})`);
+    return true;
+  })();
+  const KNOWN_HOSTS_MAX = 64 * 1024;
+  const knownHosts = new Map(); // agent -> its ~/.ssh/known_hosts, carried from one of its commands to the next
+
+  /** Empties /tmp (what the last command left there; this server keeps nothing in it). */
+  function emptyTmp() {
+    for (const f of readdirSync("/tmp")) rmSync(path.join("/tmp", f), { recursive: true, force: true });
+  }
   const send = (res, code, body) => { res.writeHead(code, { "Content-Type": "application/json" }); res.end(JSON.stringify(body)); };
   const addr = (a) => String(a ?? "").replace(/^::ffff:/, "");
 
@@ -99,10 +147,18 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
         tail = Buffer.concat([tail, chunk]);
         if (tail.length > HALF) { dropped += tail.length - HALF; tail = tail.subarray(tail.length - HALF); }
       };
+      // Its own empty HOME and TMPDIR, with only this agent's known_hosts in it.
+      const scratch = mkdtempSync("/tmp/cmd-");
+      const home = path.join(scratch, "home");
+      mkdirSync(path.join(home, ".ssh"), { recursive: true, mode: 0o700 });
+      mkdirSync(path.join(scratch, "tmp"), { mode: 0o700 });
+      if (knownHosts.has(agent)) writeFileSync(path.join(home, ".ssh", "known_hosts"), knownHosts.get(agent), { mode: 0o600 });
+      const own = path.join(ROOT, agent);
       // A minimal environment: nothing of this container's own. AGENT_RUN marks it as started by an agent.
-      const child = spawn("/bin/sh", ["-c", command], {
-        cwd: path.join(ROOT, agent), detached: true, stdio: ["ignore", "pipe", "pipe"],
-        env: { PATH: process.env.PATH, HOME: "/tmp/home", TMPDIR: "/tmp", TZ: process.env.TZ ?? "UTC", LANG: "C.UTF-8", AGENT_RUN: "1",
+      const [file, args] = isolated ? [SANDBOX_EXEC, [ROOT, own, "--", "/bin/sh", "-c", command]] : ["/bin/sh", ["-c", command]];
+      const child = spawn(file, args, {
+        cwd: own, detached: true, stdio: ["ignore", "pipe", "pipe"],
+        env: { PATH: process.env.PATH, HOME: home, TMPDIR: path.join(scratch, "tmp"), TZ: process.env.TZ ?? "UTC", LANG: "C.UTF-8", AGENT_RUN: "1",
           ...(lanProxy ? { LAN_PROXY: lanProxy } : {}) },
       });
       const timer = setTimeout(() => { timedOut = true; try { process.kill(-child.pid, "SIGKILL"); } catch { /* gone */ } }, timeout * 1000);
@@ -111,6 +167,11 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
         clearTimeout(timer);
         try { process.kill(-child.pid, "SIGKILL"); } catch { /* nothing left in its group */ }
         const left = sweep();
+        try { // what ssh learned stays this agent's, for its next command
+          const k = readFileSync(path.join(home, ".ssh", "known_hosts"));
+          if (k.length <= KNOWN_HOSTS_MAX) knownHosts.set(agent, k);
+        } catch { /* none */ }
+        try { emptyTmp(); } catch (e) { log(`couldn't empty /tmp: ${e.message}`); }
         const output = head.toString("utf8") + (dropped ? `\n… (${dropped} bytes left out) …\n` : "") + tail.toString("utf8");
         resolve({ exitCode, signal, timedOut, output: error ? `${output}${error}` : output, truncated: dropped > 0, seconds: Math.round((Date.now() - started) / 100) / 10, leftRunning: left });
       };
@@ -148,7 +209,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       if (!res.headersSent) send(res, 500, { error: "the command sandbox failed" });
     }
   });
-  mkdirSync("/tmp/home", { recursive: true, mode: 0o700 }); // commands' HOME (ssh keeps known_hosts there)
+  emptyTmp(); // a restarted server starts clean
   process.on("SIGTERM", () => { sweep(); process.exit(0); });
   server.listen(PORT, "0.0.0.0", () => log(`command sandbox listening on port ${PORT}, for ${CALLER} only`));
 }

@@ -27,7 +27,7 @@
 
 import { query } from "@anthropic-ai/claude-agent-sdk";
 import { mkdir, readdir, stat, rm } from "node:fs/promises";
-import { createWriteStream } from "node:fs";
+import { createWriteStream, realpathSync } from "node:fs";
 import path from "node:path";
 import { createAgentsServer, createSelfServer } from "./agents-tool.mjs";
 import { runCodex } from "./codex.mjs";
@@ -68,6 +68,13 @@ const PRIVACY_RULE = [
 const CODEX_SESSION = "codex:"; // prefix of saved chat sessions that are Codex threads
 const kTokens = (n) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+/** One paragraph of at most n characters, cut at a word: for the briefing above an ask card. */
+const clip = (s, n) => {
+  const t = String(s ?? "").replace(/\s+/g, " ").trim();
+  if (t.length <= n) return t;
+  const cut = t.slice(0, n);
+  return `${cut.slice(0, cut.lastIndexOf(" ") > n * 0.6 ? cut.lastIndexOf(" ") : n)}…`;
+};
 
 /** Whether a tool call is one of the agent's grants (what dontAsk would have allowed). */
 function granted(agent, toolName) {
@@ -120,6 +127,28 @@ function sessionLimit(limit) {
   return w?.utilization != null ? { used: w.utilization, resetsAt: w.resetsAt } : undefined;
 }
 
+// Files: the file a tool really opens must be in the agent's folder, whatever path it names. A link in the folder is
+// followed here first: a command in the sandbox can leave one that points nowhere there but, in this container, at
+// the control key or the database. Claude Code's own rules (forbidden, blockReadsOutsideWorkingDirectories) come after.
+const realOrNearest = (p) => { // the real path, or for a file not made yet, its nearest real folder and the rest
+  const rest = [];
+  for (let cur = p; ; cur = path.dirname(cur)) {
+    try { return path.join(realpathSync(cur), ...rest.reverse()); } catch { /* not there (yet) */ }
+    if (cur === path.dirname(cur)) return p;
+    rest.push(path.basename(cur));
+  }
+};
+export const insideWorkspace = (workdir) => async (input) => {
+  const ti = input?.tool_input ?? {};
+  const named = ti.file_path ?? ti.notebook_path ?? ti.path;
+  if (named == null || named === "") return { continue: true }; // Glob and Grep default to the folder itself
+  const root = realOrNearest(workdir), real = realOrNearest(path.resolve(workdir, String(named)));
+  if (real === root || real.startsWith(root + path.sep)) return { continue: true };
+  return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny",
+    permissionDecisionReason: `${named} is outside your folder (or a link that leads out of it): you can only use files in your own folder.` } };
+};
+export const FILE_TOOLS = "Read|Write|Edit|MultiEdit|NotebookEdit|Glob|Grep";
+
 export function createEngine({ store, registry, dataDir, tz, log = console.log }) {
   const pending = new Set(); // notifications being sent, run logs being closed
   const resets = new Map(); // agent -> times its chat was reset: a run that began before a reset doesn't save its session
@@ -132,16 +161,32 @@ export function createEngine({ store, registry, dataDir, tz, log = console.log }
   const post = (chat, role, author, text, opts) => (hooks.post ? hooks.post(chat, role, author, text, opts) : store.addMessage(chat, role, author, text, opts));
   const tasks = createTasks({ store, runAgent: (...a) => runAgent(...a), post, isRunning, log });
 
+  // What each running agent last said and thought since its last tool result: the briefing above its next ask.
+  const recent = new Map(); // agent -> { said, thought }
+
+  /** The chat message above an ask card: what it needs, where it got to, and why. */
+  function briefing(name, { kind, tool, brief, why }) {
+    const lead = kind === "takeover" ? "I need you in my browser for a moment." : tool === "Shell" ? "I'd like to run a command before I go on."
+      : kind === "tool" ? "This step needs your OK."
+      : tool === "LAN" ? "I need access to a device on your network." : tool === "PRIVATE" ? "I need you to override rule zero to use private data, once." : tool === "LAN_KEY" ? "I need a key for a device on your network." : tool === "SITE" ? "My browser needs to open another website." : "I'd like your OK before I go on.";
+    const { said, thought } = recent.get(name) ?? {};
+    const where = clip(brief, 1200) || clip(said, 1200);
+    const parts = [lead];
+    if (where) parts.push(`**Where I am:** ${where}`);
+    if (why && clip(why, 400) !== where) parts.push(`**Why this step:** ${clip(why, 400)}`);
+    if (thought) parts.push(`*What I was thinking:* ${clip(thought, 600)}`);
+    return parts.join("\n\n");
+  }
+
   /**
    * Ask the human mid-run and wait for the answer: a card under a message in the agent's chat, and a push notification.
-   * kind: "tool" (an "ask first" tool call), "approval" (request_approval; tool "LAN" for request_network_access, "LAN_KEY" for request_device_key) or "takeover" (request_takeover).
+   * kind: "tool" (an "ask first" tool call), "approval" (request_approval; tool "LAN" for request_network_access, "LAN_KEY" for request_device_key, "SITE" for request_site) or "takeover" (request_takeover).
+   * brief / why (optional): the agent's own briefing and reason, shown in the chat message with what it last said and thought.
    * Resolves with the request: status allowed | denied | done | expired, and the human's note.
    */
-  async function askHuman(name, { kind, tool = null, title, details = null, signal }) {
+  async function askHuman(name, { kind, tool = null, title, details = null, brief = null, why = null, signal }) {
     const id = store.requestAction(name, { kind, tool, title, details });
-    const text = kind === "takeover" ? "I need you in my browser for a moment." : kind === "tool" ? "This step needs your OK."
-      : tool === "LAN" ? "I need access to a device on your network." : tool === "PRIVATE" ? "I need you to override rule zero to use private data, once." : tool === "LAN_KEY" ? "I need a key for a device on your network." : "I'd like your OK before I go on.";
-    post(name, "agent", name, text, { meta: { actions: [id] } });
+    post(name, "agent", name, briefing(name, { kind, tool, brief, why }), { meta: { actions: [id] } });
     const sent = notifyAction(store, { agent: name, kind, tool, title }, log).catch((e) => log("notify", `ERROR: ${e.message}`)).finally(() => pending.delete(sent));
     pending.add(sent);
     log(name, `waiting for the human: ${title}`);
@@ -209,7 +254,9 @@ export function createEngine({ store, registry, dataDir, tz, log = console.log }
 
   // rules: "ask first" grants aren't pre-approved, so their calls reach the gate (canUseTool) instead.
   function toolPolicy(agent, rules = []) {
-    const builtins = agent.tools.filter((t) => !t.startsWith("mcp__"));
+    // Bash never runs here, in the app's container (it could read the control key and every agent's tokens): the Bash
+    // grant means run_command runs its commands in the command sandbox without asking (store.autoApprove).
+    const builtins = agent.tools.filter((t) => !t.startsWith("mcp__") && t !== "Bash");
     const mcpTools = agent.tools.filter((t) => t.startsWith("mcp__"));
     const allowed = [...mcpTools.filter((t) => !askedGrant(rules, t)), "mcp__self"];
     for (const t of builtins) {
@@ -217,8 +264,7 @@ export function createEngine({ store, registry, dataDir, tz, log = console.log }
       if (WRITE_TOOLS.has(t)) allowed.push("Edit(./**)"); // writes only inside the workspace
       else allowed.push(t);
     }
-    const denied = forbidden.flatMap((p) => [`Read(${p})`, `Edit(${p})`]);
-    if (!builtins.includes("Bash")) denied.push("Bash");
+    const denied = [...forbidden.flatMap((p) => [`Read(${p})`, `Edit(${p})`]), "Bash"];
     return { tools: builtins, allowedTools: [...new Set(allowed)], disallowedTools: denied };
   }
 
@@ -327,7 +373,11 @@ export function createEngine({ store, registry, dataDir, tz, log = console.log }
     // The log of what this run does. A log that can't be written (disk full) must not stop the run, but it is said.
     const act = (kind, text, extra = {}) => {
       try { store.logAction({ agent: name, run: runId, kind, text, ...extra }); } catch (e) { log(name, `ERROR: can't write the log: ${e.message}`); }
+      // The briefing for its next ask: what it said and thought since its last tool result.
+      if (kind === "say" || kind === "think") recent.set(name, { ...recent.get(name), [kind === "say" ? "said" : "thought"]: text });
+      else if (kind === "result" || kind === "refused") recent.delete(name);
     };
+    recent.delete(name);
     act("start", `Started (${trigger}, ${model}/${effort}): ${message ?? "its scheduled instructions"}`,
       { detail: `${message ?? agent.prompt}${images.length ? `\n\n[${images.length} image(s) attached]` : ""}` });
     hooks.running?.(name, true);
@@ -377,7 +427,7 @@ export function createEngine({ store, registry, dataDir, tz, log = console.log }
           // With "ask first" rules, calls that aren't pre-approved go to the gate, which asks or denies.
           ...(asks ? { permissionMode: "default", canUseTool: gate(agent, workdir) } : { permissionMode: "dontAsk" }),
           mcpServers,
-          hooks: { PreToolUse: [{ matcher: "WebFetch", hooks: [noLanFetch] }] },
+          hooks: { PreToolUse: [{ matcher: "WebFetch", hooks: [noLanFetch] }, { matcher: FILE_TOOLS, hooks: [insideWorkspace(workdir)] }] },
           settingSources: [],
           settings: { permissions: { blockReadsOutsideWorkingDirectories: true } },
           env: agentEnv(),
@@ -473,6 +523,7 @@ export function createEngine({ store, registry, dataDir, tz, log = console.log }
         pending.add(closed);
         stream.end();
       }
+      recent.delete(name);
       store.endRun(runId, record);
       act("end", `${record.status === "ok" ? "Finished" : `Ended (${record.status})`} after ${Math.round((Date.now() - started) / 1000)}s` +
         `${record.turns != null ? `, ${record.turns} turns` : ""}: ${outcome.result ?? ""}`, { detail: outcome.result ?? null, ok: record.status === "ok" });

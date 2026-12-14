@@ -6,9 +6,6 @@
 # chromium-l10n carries its translations (pt-PT and the other --lang values).
 FROM node:24-bookworm-slim
 
-# Bump on purpose: the guard's tool filtering depends on this server's tool names.
-ARG PLAYWRIGHT_MCP_VERSION=0.0.83
-
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       chromium chromium-l10n xvfb xauth tini ca-certificates \
@@ -16,13 +13,14 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-# The published package only: cli.js and its pinned playwright dependency, no browser download
-# (Playwright uses /usr/lib/chromium/chromium through --executable-path).
-RUN npm pack --silent "@playwright/mcp@${PLAYWRIGHT_MCP_VERSION}" \
- && tar -xzf playwright-mcp-*.tgz --strip-components=1 \
- && rm playwright-mcp-*.tgz \
- && PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install --omit=dev --no-audit --no-fund \
+# The Playwright MCP server at the version in package.json (bump it on purpose: the guard's tool filtering depends on its
+# tool names), with exactly the packages in package-lock.json, checked against its hashes (npm ci). No browser download:
+# Playwright uses /usr/lib/chromium/chromium through --executable-path. /app/cli.js is where the guard starts it.
+COPY package.json package-lock.json ./
+RUN PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm ci --omit=dev --no-audit --no-fund \
+ && ln -s node_modules/@playwright/mcp/cli.js /app/cli.js \
  && npm cache clean --force \
+ && node /app/cli.js --version \
  && /usr/lib/chromium/chromium --version
 
 ENV NODE_ENV=production PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1

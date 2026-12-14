@@ -32,7 +32,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { validateAgent, validateProfile, GRANTABLE_BUILTINS, HUMAN_ONLY_TOOLS, BASE_TOOLS, LIMITS, EFFORTS, MEMORY_TEXT_MAX, SHELL_TOOL, AUTO_APPROVED, diff } from "./store.mjs";
 import { COMMAND_MAX, TIMEOUT_DEFAULT, TIMEOUT_MAX } from "./shell.mjs";
-import { LOGIN_NAME_RE, siteAllowed, deviceOf, loginSite } from "./logins.mjs";
+import { LOGIN_NAME_RE, siteAllowed, siteRule, deviceOf, loginSite } from "./logins.mjs";
 import { validateTarget, TARGET_ID_RE } from "./lan.mjs";
 
 /** Marks an approval request that asks for a device on the human's network (request_network_access), for the UI. */
@@ -41,6 +41,8 @@ export const LAN_TOOL = "LAN";
 export const LAN_KEY_TOOL = "LAN_KEY";
 /** Marks a request to override rule zero for one use of private data (request_private_data): only the human's click allows it. */
 export const PRIVATE_TOOL = "PRIVATE";
+/** Marks a request to let the browser open one more website (request_site): the human approves it in the chat. */
+export const SITE_TOOL = "SITE";
 
 // Tools an agent can ask for: the built-ins plus the human's MCP servers.
 const grantable = (registry) => [...GRANTABLE_BUILTINS, ...Object.keys(registry).map((k) => `mcp__${k}`)];
@@ -211,8 +213,6 @@ function agentsTools(ctx) {
  */
 export function makeSelfHandlers(ctx) {
   const { store, registry, caller } = ctx;
-  // The human talking to this agent directly (UI chat or `agents ask`), not a schedule, group or other agent.
-  const fromHuman = ctx.depth === 0 && (ctx.trigger === "chat" || ctx.trigger === "ask:human");
 
   return {
     // Only registered while the human talks to this agent directly (canAskAgents): same checks as in "agents".
@@ -261,12 +261,13 @@ export function makeSelfHandlers(ctx) {
       const current = store.get(caller);
       const { errors, profile } = validateProfile({ displayName: display_name, description, prompt, schedule });
       if (errors.length) return text(`Not valid, fix and retry:\n- ${errors.join("\n- ")}`, true);
-      // Name and description apply at once; instructions and schedule only when the human asked directly.
+      // Name and description apply at once. Instructions and schedule are always a proposal the human approves, even in
+      // their own chat: a page or a file read earlier in the same run could have asked for the change, and it would last.
       const { prompt: newPrompt, schedule: newSchedule, ...instant } = profile;
       const actor = `${caller} (self${reason ? `: ${reason.slice(0, 200)}` : ""})`;
       const out = [];
 
-      const changed = store.setProfile(caller, fromHuman ? profile : instant, actor);
+      const changed = store.setProfile(caller, instant, actor);
       const labels = { displayName: "display name", description: "description", prompt: "instructions", schedule: "schedule" };
       if (changed.length) out.push(`Saved: ${changed.map((k) => labels[k]).join(", ")}.` +
         (changed.some((k) => k !== "prompt") ? " The human sees it in the app right away." : ""));
@@ -274,20 +275,17 @@ export function makeSelfHandlers(ctx) {
       const gated = {};
       if (newPrompt !== undefined && newPrompt !== current.prompt) gated.prompt = newPrompt;
       if (newSchedule !== undefined && newSchedule !== current.schedule) gated.schedule = newSchedule;
-      if (!fromHuman && Object.keys(gated).length) {
+      if (Object.keys(gated).length) {
         const { errors: invalid, agent } = validateAgent({ ...current, ...gated }, "agent", registry, current);
         if (invalid.length) return text(`Not valid, fix and retry:\n- ${invalid.join("\n- ")}`, true);
         try {
           const id = store.propose("update", agent, reason || `Update my ${Object.keys(gated).map((k) => labels[k]).join(" and ")}`, caller);
           const what = Object.keys(gated).map((k) => labels[k]);
-          out.push(`Your new ${what.join(" and ")} ${what.length > 1 ? "need" : "needs"} the human's approval (you weren't asked directly by them): proposal #${id}.`);
+          out.push(`Your new ${what.join(" and ")} ${what.length > 1 ? "need" : "needs"} the human's OK: proposal #${id}. They approve it with ` +
+            "the button under your reply (or in the Approvals tab); tell them it's waiting there.");
         } catch (e) { return text(e.message, true); }
       }
       if (!out.length) return text("Nothing changed: that is already your profile.");
-      if (changed.includes("prompt")) out.push("Your new instructions apply from your next message.");
-      if (changed.includes("schedule")) out.push(current.enabled
-        ? (newSchedule ? `You now run by yourself on "${newSchedule}" (${ctx.tz ?? "UTC"}), starting within a few seconds.` : "You no longer run on a schedule.")
-        : "Note: you are turned off, so the schedule only starts once the human turns you back on.");
       return text(out.join("\n"));
     },
 
@@ -303,6 +301,7 @@ export function makeSelfHandlers(ctx) {
           })(),
           how_to_use: "To sign in, type a login's NAME (e.g. VINTED_PASSWORD) into the form field: the browser types the real value. " +
             "You never see or ask for values, and you can use only the logins listed here. If what you need isn't here, call request_login. " +
+            "A page your browser refuses (\"blocked\", ERR_BLOCKED_BY_CLIENT), e.g. a sign-in page on another host: call request_site with that address (it asks for its main domain). " +
               "A device on the human's network that isn't listed: call request_network_access first.",
         }, null, 2));
       } catch (e) { return text(e.message, true); }
@@ -340,6 +339,35 @@ export function makeSelfHandlers(ctx) {
       } catch (e) { return text(e.message, true); }
     },
 
+    // One more website the browser may open pages on: its main domain and every subdomain, on the human's OK.
+    request_site: async ({ site, reason }, extra) => {
+      const domain = deviceOf(site) ? null : siteRule(site);
+      if (!domain) return text(`"${site}" isn't a website address: pass the address the browser refused, e.g. https://auth.olx.pt`, true);
+      let listing;
+      try { listing = await ctx.vault.list(); } catch (e) { return text(e.message, true); }
+      if (siteAllowed(`https://${domain}`, listing.sites.map((s) => s.rule))) {
+        return text(`Your browser can already open ${domain} and every address under it. If it still refuses a page, the page names the address it refused: ask for that one.`);
+      }
+      const why = String(reason ?? "").replace(/\s+/g, " ").trim();
+      const details = [
+        `Website: ${domain} and every address under it (e.g. www.${domain}, login.${domain})`,
+        `Why: ${why}`,
+        `Agent: ${caller}`,
+        "It lets every agent's browser open pages there. A page there still loads its images and scripts from anywhere, never from your network.",
+        "Each browser restarts in a few seconds to pick it up; sign-ins are kept. You can remove it later in the agent's details (What it can reach).",
+      ].join("\n");
+      let r;
+      try {
+        r = await ctx.askHuman({ kind: "approval", tool: SITE_TOOL, details, why, signal: extra?.signal, title: `Let its browser open ${domain} (and its subdomains)` });
+      } catch (e) { return text(e.message, true); }
+      if (r.status === "expired") return text(`The human didn't answer in time. Stop and tell them your browser needs ${domain} and why.`, true);
+      if (r.status !== "allowed") return text(`The human said no${r.note ? `: "${r.note}"` : ""}. Don't try to reach it another way.`, true);
+      try { await ctx.vault.sites({ add: domain, note: why }); } catch (e) { return text(e.message, true); }
+      store.event(r.decidedBy ?? "human", "site-allow", caller, { site: domain });
+      return text(`The human allowed it${r.note ? ` ("${r.note}")` : ""}: your browser can open ${domain} and every address under it now. ` +
+        "It restarts in a few seconds to pick that up (your sign-ins are kept, your tabs are not): wait a moment, then open the page again.");
+    },
+
     request_takeover: async ({ reason }, extra) => {
       let r;
       try { r = await ctx.askHuman({ kind: "takeover", title: reason, signal: extra?.signal }); } catch (e) { return text(e.message, true); }
@@ -367,7 +395,7 @@ export function makeSelfHandlers(ctx) {
     // database, the logs, the vault or the stack's secrets (shell.mjs). It waits for the human unless one of the agent's
     // command rules (set by the human only) auto-approves it. LAN access: only the targets the human granted this agent,
     // through the LAN gateway (lan.mjs), with a token that lives as long as this one command.
-    run_command: async ({ command, reason, timeout_seconds }, extra) => {
+    run_command: async ({ command, reason, context, timeout_seconds }, extra) => {
       const cmd = String(command ?? "").trim();
       const seconds = Math.min(Math.max(Math.round(timeout_seconds ?? TIMEOUT_DEFAULT), 1), TIMEOUT_MAX);
       if (!cmd || cmd.length > COMMAND_MAX) return text(`A command is 1 to ${COMMAND_MAX} characters. Put longer scripts in a file in your folder and run that.`, true);
@@ -377,17 +405,23 @@ export function makeSelfHandlers(ctx) {
       let targets = [];
       if (ctx.lan) { try { targets = await ctx.lan.forAgent(caller); } catch { targets = []; } }
       const reachLine = (list) => list.length ? list.map((t) => `${t.name} ${t.host}:${t.port} (${t.mode === "full" ? "full" : "read-only"})`).join(", ") : "nothing";
-      const auto = store.autoApprove(caller, cmd);
+      let auto = store.autoApprove(caller, cmd);
+      // The Bash grant gives no network access: a command for one of this agent's devices asks the human as usual.
+      if (auto?.bash && targets.length && /\blan(-ssh|-connect)?\b/.test(cmd)) auto = null;
       const byRule = auto;
       const lanCap = byRule ? byRule.lan : "full";
       const lanNote = targets.length
         ? (lanCap === "none" ? "none (what lets it run without asking gives no LAN access)" : `${reachLine(targets.map((t) => ({ ...t, mode: lanCap === "read" ? "read" : t.mode })))}, with \`lan <command>\``)
         : "none";
-      const header = `Command:\n${cmd}\n\nWhy: ${why}\nAgent: ${caller}\nWhere: the command sandbox, in ${caller}'s folder, for at most ${seconds}s\nYour network: ${lanNote}`;
+      const brief = String(context ?? "").replace(/\s+/g, " ").trim();
+      const header = `Command:\n${cmd}\n\nWhy: ${why}${brief ? `\nWhere it got to: ${brief}` : ""}\nAgent: ${caller}\nWhere: the command sandbox, in ${caller}'s folder, for at most ${seconds}s\nYour network: ${lanNote}`;
       let answered, by;
       if (byRule?.readOnly) {
         answered = `auto-approved as read-only (the human lets ${caller} run read-only commands without asking), at ${new Date().toISOString()}`;
         by = "read-only access";
+      } else if (byRule?.bash) {
+        answered = `auto-approved by ${caller}'s Bash grant (set by the human), at ${new Date().toISOString()}`;
+        by = "the Bash grant";
       } else if (byRule) {
         const rules = byRule.rules.map((r) => `#${r.id} ${r.kind} \`${r.pattern}\``).join(", ");
         answered = `auto-approved by rule ${rules} (set by the human), at ${new Date().toISOString()}`;
@@ -396,7 +430,7 @@ export function makeSelfHandlers(ctx) {
         let r;
         const title = `Run a command: ${cmd}`;
         const details = header;
-        try { r = await ctx.askHuman({ kind: "tool", tool: SHELL_TOOL, title, details, signal: extra?.signal }); }
+        try { r = await ctx.askHuman({ kind: "tool", tool: SHELL_TOOL, title, details, brief, why, signal: extra?.signal }); }
         catch (e) { return text(e.message, true); }
         answered = `${r.status} by ${r.decidedBy ?? "nobody"} at ${r.decidedAt ?? "-"}`;
         if (r.status !== "allowed") {
@@ -427,7 +461,8 @@ export function makeSelfHandlers(ctx) {
         `${header}\n\nAnswer: ${answered}\nResult: ${how}, ${out.seconds}s${out.truncated ? " (output cut in the middle)" : ""}${lan ? `\nLAN access: ${reachLine(lan.targets)}` : ""}\n\nOutput:\n${out.output}`,
         out.exitCode === 0 && !out.timedOut);
       const shown = out.output.length > 20_000 ? `${out.output.slice(0, 8000)}\n… (${out.output.length - 20_000} characters left out) …\n${out.output.slice(-12_000)}` : out.output;
-      return text(`${byRule ? (byRule.readOnly ? "(ran without asking: it only reads, and you may run read-only commands freely)\n" : "(ran without asking: one of your command rules allows it)\n") : ""}${how} (${out.seconds}s)\n\n${shown || "(no output)"}`, out.exitCode !== 0 || out.timedOut);
+      return text(`${byRule ? (byRule.readOnly ? "(ran without asking: it only reads, and you may run read-only commands freely)\n"
+        : byRule.bash ? "(ran without asking: you have the Bash grant)\n" : "(ran without asking: one of your command rules allows it)\n") : ""}${how} (${out.seconds}s)\n\n${shown || "(no output)"}`, out.exitCode !== 0 || out.timedOut);
     },
 
     // What this agent may reach on the human's network, and how. Names and addresses only: credentials stay in the gateway.
@@ -462,16 +497,19 @@ export function makeSelfHandlers(ctx) {
             "Where ssh lists vault_logins, the gateway can sign in with that saved password instead: `lan-ssh -l <user> --login <NAME> <name> <command>` (the user on the device, e.g. admin; the password stays in the gateway). " +
             "For a command that needs root, add `--sudo <NAME>` (a vault login of that device holding the sudo password of the user you sign in as, often the same NAME as --login) " +
             "and leave sudo out of the command: the gateway runs it with sudo and types the password into sudo's prompt. " +
-            "Don't put shell operators in the remote command (; && | quotes): run one plain command per call. For a target without ssh, call request_device_key with kind \"ssh\", " +
+            "The words after the device go to its shell as one line: to pipe on the device, quote the whole remote command (lan-ssh pi 'journalctl -u nginx | tail -n 50'). " +
+            "Don't chain or redirect there (; && > $): run one command or pipeline per call. For a target without ssh, call request_device_key with kind \"ssh\", " +
             "or ask the human to save the device's password in the vault (its site: http://IP:PORT of that device) and grant it to you.",
           "Anything not listed here is unreachable. If you need another device, call request_network_access with its IP, port and why: the human approves it in the chat.",
         ] : ["You can't reach anything on the human's network yet. If a task needs a device there, call request_network_access with its IP, port and why: the human approves it in the chat."],
         commands_you_may_run_without_asking: rules.map((r) => ({ [r.kind === "exact" ? "exactly" : "starting_with"]: r.pattern, lan: r.lan })),
         read_only_commands_without_asking: store.get(caller)?.readOnlyCommands
           ? "yes: commands that only read run without asking, alone or piped: in your own folder (ls, cat, head, tail, grep, rg, find, jq, wc, du, stat, diff, sort...); " +
-            "on a device granted to you, one plain read-only command over ssh (lan-ssh <device> cat|ls|df|free|uptime|ps|systemctl status|journalctl|docker ps|docker logs|ip addr|ss...) " +
-            "and GETs with `lan curl -s http://<device-ip>:<port>/...` (no -o, -d, -X, -w). Still asks: --sudo, anything that writes, deletes, restarts or changes something, " +
-            "anything naming private data (keys, passwords, tokens, .env, shadow, .ssh...), the internet, git, sed, awk or a script."
+            "on a device granted to you, any read-only command over ssh, as root with --sudo too, or a pipeline of them quoted as one remote command " +
+            "(lan-ssh <device> cat|ls|grep|df|ps|systemctl status|journalctl|docker ps|docker logs|ip addr|iptables -L|sysctl|smartctl -a|kubectl get...; " +
+            "lan-ssh pi 'journalctl -u nginx | grep -i error | tail -n 20') and GETs with `lan curl -s http://<device-ip>:<port>/...` (no -o, -d, -X, -w). " +
+            "Still asks: anything that writes, deletes, restarts or changes something, ; && > $ or globs in the remote command, " +
+            "anything naming private data (keys, passwords, tokens, .env, shadow, .ssh...), raw disks, /dev/watchdog and a process's /proc/<pid>/fd, the internet, git, sed, awk or a script."
           : "no",
       }, null, 2));
     },
@@ -511,7 +549,7 @@ export function makeSelfHandlers(ctx) {
       ].join("\n");
       let r;
       try {
-        r = await ctx.askHuman({ kind: "approval", tool: LAN_TOOL, details, signal: extra?.signal,
+        r = await ctx.askHuman({ kind: "approval", tool: LAN_TOOL, details, why, signal: extra?.signal,
           title: `Reach ${wanted.name} (${label}), ${access === "full" ? "full access" : "read-only"}${wantBrowser ? ", also from its browser" : ""}` });
       } catch (e) { return text(e.message, true); }
       if (r.status === "expired") return text("The human didn't answer in time. Tell them which device you need (IP and port) and why.", true);
@@ -629,6 +667,7 @@ function selfTools(ctx) {
     ["get_profile", "Your own profile: id, display name, description and full instructions (prompt).", {}, h.get_profile],
     ["update_profile",
       "Change your own name, description, instructions or schedule when the human asks you to. Only the fields you pass change. " +
+      "Name and description apply at once; new instructions or a new schedule wait for the human's OK (a button under your reply). " +
       "Read get_profile first: prompt replaces your whole instructions, so keep what still applies.",
       {
         display_name: z.string().max(60).optional().describe('Name shown to the human, e.g. "Matias, the Market Researcher". Empty string resets it to your id.'),
@@ -670,6 +709,15 @@ function selfTools(ctx) {
           failed: z.boolean().optional().describe("true when the site rejected the saved login, so the human types it again"),
         },
         h.request_login],
+      ["request_site",
+        "Ask the human to let your browser open one more website (its main domain and every subdomain): when a page says the browser may not open it " +
+        "(e.g. a site's sign-in page lives on another domain). Pass the address it refused: you get its main domain and every subdomain. This waits for their answer; " +
+        "on a yes your browser restarts in a few seconds (sign-ins kept), then open the page again.",
+        {
+          site: z.string().max(200).describe('The address the browser refused, e.g. "https://accounts.example.com": you get example.com and all its subdomains'),
+          reason: z.string().min(5).max(300).describe("Why you need it, in the human's language (shown to them)"),
+        },
+        h.request_site],
       ["request_takeover",
         "Ask the human to do something in your browser that only they can (a captcha, a code sent to them, a check you can't pass). " +
         "Leave the page where they need to act. This waits until they hand the browser back (or don't answer in time).",
@@ -696,6 +744,8 @@ function selfTools(ctx) {
       {
         command: z.string().min(1).max(COMMAND_MAX).describe('The exact command line, e.g. "ls -la reports" or "lan curl -s http://192.168.1.50:8123/api/states | jq length"'),
         reason: z.string().min(5).max(300).describe("Why you need to run it, in the human's language (shown to them with the command)"),
+        context: z.string().min(10).max(1200).describe("A short briefing for the human, in their language: what you're working on, what you found so far " +
+          "and what this command will tell you or let you do next (2-4 sentences). It's the message they read before deciding."),
         timeout_seconds: z.number().int().min(1).max(TIMEOUT_MAX).optional().describe(`How long it may run (default ${TIMEOUT_DEFAULT}, at most ${TIMEOUT_MAX})`),
       },
       h.run_command],
@@ -773,11 +823,12 @@ const selfInstructions = (ctx) => "Your own profile. When the human asks you to 
   "and lasts beyond this conversation. When they ask you to change what you can use, call change_tools. " +
   `You always have ${BASE_TOOLS.join(", ")}; anything else you need, request with change_tools and the human approves it. ` +
   "To run a terminal command, call run_command with the exact command and why: the human approves it before it runs (unless " +
-  "one of your command rules allows it). For a device on the human's home network, call network_access first; if it isn't " +
+  "one of your command rules allows it, or you have the Bash grant). For a device on the human's home network, call network_access first; if it isn't " +
   "there, ask for it with request_network_access (never tell the human to go grant it themselves). " +
   "Keep notes for later runs with remember and forget. Before an irreversible or public step the human didn't ask for, call request_approval." +
   (ctx.vault ? " To sign in to a website, call list_logins and type the login NAMES into the form fields: the browser fills in " +
     "the real values. Never ask for a password in the chat: if a login is missing, call request_login and stop. " +
+    "If your browser refuses a page (\"blocked\", ERR_BLOCKED_BY_CLIENT), call request_site with its address. " +
     "For a captcha or a code only the human has, call request_takeover." : "");
 
 const sdkServer = (name, instructions, tools) => createSdkMcpServer({

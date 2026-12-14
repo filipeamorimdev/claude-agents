@@ -11,9 +11,12 @@
 //   - in its own folder: ls, cat, grep, find, jq, wc... (READ_ONLY below), with no network at all (no "..", "~",
 //     absolute paths outside it, /tmp, which every agent's commands share, globs that climb out, or a symlink that
 //     leads out of it)
-//   - on a device you granted it: `lan-ssh <device> <read-only command>` (cat, ls, df, systemctl status, journalctl,
-//     docker ps, ip addr...: REMOTE_READ_ONLY) and `lan curl http://<device>/...` (GET only). Not with --sudo, and not
-//     when a word points at private data there (keys, passwords, tokens, .env, shadow...: PRIVATE_WORD)
+//   - on a device you granted it: any read-only command, `lan-ssh <device> <command>`, or a pipeline of them in quotes
+//     (`lan-ssh pi 'journalctl -u nginx | grep -i error | tail -n 20'`): cat, ls, grep, df, ps, systemctl status,
+//     journalctl, docker ps/logs, ip addr, iptables -L, smartctl -a, sysctl, kubectl get... (REMOTE_READ_ONLY), and
+//     `lan curl http://<device>/...` (GET only). As root too (--sudo), but not when a word points at private data there
+//     (keys, passwords, tokens, .env, shadow...: PRIVATE_WORD), and not a file that acts when opened (a watchdog, a raw
+//     disk: opensOk)
 // Anything else still asks: a command that writes, deletes or installs, restarts or changes a device, private data,
 // anything that reaches the internet, git, sed, awk, scripts.
 //
@@ -42,6 +45,14 @@ const NEVER = /\bagents\b|\bpurge\b|agent_log|agents\.db|\/data\b|\/run\/control
  * Quotes are respected: inside single quotes everything is text; inside double quotes only $ and ` are special.
  */
 export function pipelineParts(cmd) {
+  return splitPipeline(cmd)?.map((p) => p.replace(/\s+/g, " ")) ?? null;
+}
+
+/**
+ * The same parts as the shell will read them: nothing collapsed, so a tab or a line break inside quotes stays what it is
+ * (the read-only check judges this text, not a tidied copy: `'cat x<newline>reboot'` is two commands on a device).
+ */
+function splitPipeline(cmd) {
   const s = String(cmd ?? "");
   const parts = [];
   let cur = "", quote = null;
@@ -61,7 +72,7 @@ export function pipelineParts(cmd) {
   }
   if (quote) return null;
   parts.push(cur.trim());
-  return parts.every(Boolean) ? parts.map((p) => p.replace(/\s+/g, " ")) : null;
+  return parts.every(Boolean) ? parts : null;
 }
 
 /** Validate a rule from the UI or CLI. Returns { errors, rule }. */
@@ -116,8 +127,10 @@ const READ_ONLY = {
   env: (w) => w.length === 0, // env CMD runs CMD
 };
 /**
- * Shell words of one plain command, quotes removed (pipelineParts already refused $ ` ; & > < { } and the rest).
+ * Shell words of one plain command, quotes removed (splitPipeline already refused $ ` ; & > < { } and the rest).
+ * Split on unquoted spaces and tabs, as sh splits them.
  * glob: the word has an unquoted * ? or [, which the shell expands into names.
+ * tilde: an unquoted ~ the shell may expand into a home folder (at the start, or after = or :).
  */
 function words(part) {
   const out = []; let cur = null, q = null;
@@ -126,11 +139,12 @@ function words(part) {
     // As sh reads it: in double quotes a backslash escapes only $ ` " \ and a newline, and stays text before anything else.
     if (q === '"' && c === "\\" && i + 1 < part.length && '$`"\\\n'.includes(part[i + 1])) { cur.text += part[++i]; continue; }
     if (q) { if (c === q) q = null; else cur.text += c; continue; }
-    cur ??= { text: "", glob: false };
+    if (c === " " || c === "\t") { if (cur) out.push(cur); cur = null; continue; }
+    cur ??= { text: "", glob: false, tilde: false };
     if (c === "'" || c === '"') { q = c; continue; }
     if (c === "\\") { cur.text += part[++i] ?? ""; continue; }
-    if (c === " ") { if (cur.text || part[i - 1] === "'" || part[i - 1] === '"') out.push(cur); cur = null; continue; }
     if ("*?[".includes(c)) cur.glob = true;
+    if (c === "~" && (cur.text === "" || /[=:]$/.test(cur.text))) cur.tilde = true;
     cur.text += c;
   }
   if (cur) out.push(cur);
@@ -219,55 +233,177 @@ const PRIVATE_WORD = /shadow|sudoers|\.ssh\b|id_(rsa|dsa|ecdsa|ed25519)|authoriz
 // The first word that isn't an option: a subcommand ("systemctl status", "docker ps").
 const sub = (w) => w.find((x) => !x.startsWith("-"));
 const subIn = (...ok) => (w) => !w[0]?.startsWith("-") && ok.includes(sub(w));
+const subOrNone = (...ok) => (w) => w.length === 0 || subIn(...ok)(w);
+// systemd's tools can be pointed at another machine or container: that's not the device you granted.
+const thisMachine = noOpt("-H", "--host", "-M", "--machine");
+// `<tool> --version` and the like, and nothing else: given anything else these run programs or scripts.
+const versionOnly = (w) => w.length === 1 && ["--version", "-version", "-V", "-v", "version"].includes(w[0]);
+const VERSIONS = Object.fromEntries(["node", "npm", "python", "python3", "perl", "php", "java", "go", "rustc", "cargo", "gcc", "make",
+  "nginx", "apache2", "httpd", "openssl", "ssh", "curl", "wget", "git", "terraform"].map((n) => [n, versionOnly]));
+const dockerRead = (w) => {
+  if (w[0]?.startsWith("-")) return false; // -H another daemon, --config another config
+  const [a, b] = w;
+  // Not inspect or compose config: they print the containers' environment, where passwords live.
+  if (["ps", "images", "version", "info", "logs", "top", "port", "stats", "diff", "history", "events"].includes(a)) return true;
+  if (a === "compose") return ["ls", "ps", "logs", "images", "top", "version"].includes(b);
+  if (a === "container") return ["ls", "ps", "list", "logs", "top", "port", "stats", "diff"].includes(b);
+  if (a === "image") return ["ls", "list", "history"].includes(b);
+  if (["network", "volume", "context", "node", "service", "stack"].includes(a)) return ["ls", "list"].includes(b);
+  return a === "system" && ["df", "info", "events"].includes(b);
+};
+// iptables: listing only. -Z (zero the counters) and every change ask, in a group of letters too (-nvLZ).
+const iptablesRead = (w) => w.some((x) => hasOpt(x, "-L") || hasOpt(x, "-S") || x === "--list" || x === "--list-rules")
+  && !w.some((x) => /^-[^-]*[AIDRFZNXPE]/.test(x) || /^--(append|insert|delete|replace|flush|zero|new-chain|delete-chain|policy|rename-chain|modprobe)/.test(x));
 // On a device, the same READ_ONLY commands (paths may be anywhere there: reading the device is the point), minus the
 // ones that print every environment variable or search whole trees (grep -r, rg) where private files hide, plus the
 // usual looks at a machine's state. Each only reads; anything that changes state (systemctl restart, ip link set,
-// docker rm, dmesg -c, ss -K, journalctl --vacuum...) is refused and asks.
+// docker rm, dmesg -c, ss -K, journalctl --vacuum, sysctl -w, iptables -F, smartctl -t...) is refused and asks.
 const { env: _e, printenv: _p, rg: _r, ...REMOTE_BASE } = READ_ONLY;
 const noRecurse = noOpt("-r", "-R", "--recursive", "--dereference-recursive", "-d", "--directories");
 const REMOTE_READ_ONLY = {
-  ...REMOTE_BASE,
+  ...REMOTE_BASE, ...VERSIONS,
   grep: noRecurse, egrep: noRecurse, fgrep: noRecurse,
-  systemctl: (w) => ["status", "list-units", "list-unit-files", "list-timers", "list-sockets", "is-active", "is-enabled", "is-failed", "show"].includes(sub(w))
-    && !w.some((x) => hasOpt(x, "-H") || hasOpt(x, "--host") || hasOpt(x, "-M") || hasOpt(x, "--machine")),
-  journalctl: (w) => !w.some((x) => /^--(vacuum-|rotate|flush|sync|relinquish|smart-relinquish|setup-keys|update-catalog|file|directory|root|image)/.test(x) || hasOpt(x, "-D") || hasOpt(x, "-i")),
-  docker: (w) => {
-    if (w[0]?.startsWith("-")) return false; // -H another daemon, --config another config
+  // files and text
+  strings: any, base64: any, base32: any, test: any, expr: any, lsattr: any, getfacl: any, namei: any, whereis: any, locate: any,
+  zcat: any, bzcat: any, xzcat: any, zstdcat: noOpt("-o", "--output-dir-flat", "--output-dir-mirror"),
+  // the system and its services
+  systemctl: both((w) => w.length === 0 || ["status", "show", "cat", "list-units", "list-unit-files", "list-timers", "list-sockets",
+    "list-dependencies", "list-jobs", "list-paths", "list-automounts", "is-active", "is-enabled", "is-failed", "is-system-running",
+    "get-default"].includes(sub(w)), thisMachine),
+  // --cursor-file writes the cursor to that file when it's done (as root: any file).
+  journalctl: (w) => !w.some((x) => /^--(vacuum-|rotate|flush|sync|relinquish|smart-relinquish|setup-keys|update-catalog|file|directory|root|image|cursor-file)/.test(x) || hasOpt(x, "-D") || hasOpt(x, "-i")),
+  hostnamectl: both((w) => w.length === 0 || (w.length === 1 && w[0] === "status"), thisMachine),
+  timedatectl: both(subOrNone("status", "show", "timesync-status", "show-timesync", "list-timezones"), thisMachine),
+  localectl: both(subOrNone("status", "list-locales", "list-keymaps"), thisMachine),
+  networkctl: both(subOrNone("list", "status", "lldp"), thisMachine),
+  resolvectl: both(subOrNone("status", "statistics"), thisMachine),
+  "systemd-analyze": both(subOrNone("time", "blame", "critical-chain"), thisMachine),
+  service: (w) => (w.length === 1 && w[0] === "--status-all") || (w.length === 2 && w[1] === "status" && !w[0].startsWith("-")),
+  "rc-status": any, "rc-service": (w) => w.length === 2 && w[1] === "status" && !w[0].startsWith("-"),
+  crontab: (w) => w.length === 1 && w[0] === "-l",
+  sysctl: (w) => !w.some((x) => x.includes("=") || hasOpt(x, "-w") || hasOpt(x, "-p") || x === "--write" || x.startsWith("--load") || x === "--system"),
+  lsb_release: any, getconf: any, locale: any, groups: any, users: any, getent: any, pstree: any, pidof: any, pmap: any,
+  uptime: any, free: any, df: any, nproc: any, arch: any, vmstat: any, iostat: any, mpstat: any, sar: noOpt("-o"),
+  w: any, who: any, last: noOpt("-f"), lastlog: noOpt("-C", "--clear", "-S", "--set"), pgrep: any, lsof: any, fuser: noOpt("-k", "--kill"),
+  top: (w) => w.some((x) => hasOpt(x, "-b")),
+  dmesg: noOpt("-c", "-C", "--clear", "-n", "--console-level", "-D", "--console-off", "-E", "--console-on", "-F", "--file"),
+  // hardware and disks
+  lsblk: any, lscpu: any, lsusb: any, lspci: any, lsmod: any, findmnt: any, lshw: noOpt("-dump"), dmidecode: noOpt("--dump-bin"),
+  sensors: noOpt("-s", "--set", "-c", "--config-file"),
+  mount: (w) => w.length === 0 || (w.length === 1 && hasOpt(w[0], "-l")),
+  swapon: (w) => w.length > 0 && w.every((x) => /^(--show(=[\w,]+)?|-s|--summary|--noheadings|--raw|--bytes)$/.test(x)),
+  fdisk: (w) => w[0] === "-l" || w[0] === "--list",
+  smartctl: noOpt("-s", "--smart", "-o", "--offlineauto", "-S", "--saveauto", "-t", "--test", "-C", "--captive", "-X", "--abort", "--set"),
+  mdadm: (w) => ["--detail", "-D", "--query", "-Q", "--examine", "-E", "--detail-platform"].includes(w[0])
+    && w.slice(1).every((x) => !x.startsWith("-") || ["--scan", "-s", "--verbose", "-v", "--brief", "-b"].includes(x)),
+  lvs: any, vgs: any, pvs: any, lvdisplay: any, vgdisplay: any, pvdisplay: any,
+  zpool: subIn("list", "status", "iostat"), zfs: subIn("list", "get"),
+  btrfs: (w) => {
     const [a, b] = w;
-    if (["ps", "images", "version", "info", "logs", "top", "port", "stats"].includes(a)) return true;
-    return (["container", "image", "network", "volume", "compose"].includes(a) && ["ls", "ps"].includes(b)) || (a === "system" && b === "df");
+    return (["filesystem", "fi"].includes(a) && ["show", "df", "usage", "du"].includes(b)) || (["subvolume", "sub"].includes(a) && ["list", "show"].includes(b))
+      || (["device", "dev"].includes(a) && b === "stats" && !w.some((x) => hasOpt(x, "-z") || x === "--reset"))
+      || (["scrub", "balance"].includes(a) && b === "status") || (a === "version" && w.length === 1);
   },
+  vcgencmd: (w) => w.length >= 1 && w.length <= 2 && /^(measure_[a-z_]+|get_[a-z_]+|version|commands)$/.test(w[0]) && !w[1]?.startsWith("-"),
+  // network
   ip: (w) => !w.some((x) => /^(add|del|delete|set|flush|change|replace|append|prepend|restore|exec|netns|-b|-batch|-force|-n|-netns)$/.test(x)),
   ss: noOpt("-K", "--kill", "-D", "--diag", "-F", "--filter"), netstat: any,
-  lsblk: any, lscpu: any, lsusb: any, lspci: any, lsmod: any, findmnt: any, nproc: any, arch: any, vmstat: any, iostat: any,
-  mpstat: any, w: any, who: any, last: noOpt("-f"), lastlog: any, sensors: noOpt("-s", "--set", "-c", "--config-file"), pgrep: any, lsof: any,
-  mount: (w) => w.length === 0 || (w.length === 1 && hasOpt(w[0], "-l")),
-  dmesg: noOpt("-c", "-C", "--clear", "-n", "--console-level", "-D", "--console-off", "-E", "--console-on", "-F", "--file"),
-  top: (w) => w.some((x) => hasOpt(x, "-b")),
-  zpool: subIn("list", "status", "iostat"), zfs: subIn("list", "get"),
+  ifconfig: (w) => w.length <= 1, iwconfig: (w) => w.length <= 1, iwgetid: any,
+  route: (w) => w.every((x) => /^-[nveFC]+$/.test(x)),
+  arp: (w) => w.every((x) => !x.startsWith("-") || /^-[anveHi]+$/.test(x)),
+  ethtool: (w) => w.length === 1 ? !w[0].startsWith("-")
+    : w.length === 2 && /^(-i|--driver|-S|--statistics|-k|--show-features|-a|--show-pause|-g|--show-ring|-c|--show-coalesce|-l|--show-channels|-T|--show-time-stamping|-m|--module-info|--show-eee|-P|--show-permaddr)$/.test(w[0]),
+  iptables: iptablesRead, ip6tables: iptablesRead,
+  "iptables-save": noOpt("-f", "--file", "-M", "--modprobe"), "ip6tables-save": noOpt("-f", "--file", "-M", "--modprobe"),
+  nft: (w) => { const i = w.findIndex((x) => !x.startsWith("-")); return i >= 0 && w[i] === "list" && w.slice(0, i).every((x) => /^-[ansjNyt]+$/.test(x)); },
+  ufw: (w) => w[0] === "status" && w.slice(1).every((x) => ["verbose", "numbered"].includes(x)),
+  wg: (w) => w[0] === "show" && !w.some((x) => /private|preshared|dump/.test(x)),
+  tailscale: subIn("status", "ip", "version"),
   nvram: (w) => w.length === 2 && w[0] === "get",
+  // containers
+  docker: dockerRead, podman: dockerRead,
+  kubectl: subIn("get", "describe", "logs", "top", "version", "api-resources", "api-versions", "events", "explain"),
+  helm: subIn("list", "ls", "status", "version"),
+  // packages
   dpkg: (w) => w.length >= 1 && ["-l", "--list", "-s", "--status", "-L", "--listfiles", "-S", "--search"].includes(w[0]),
+  "dpkg-query": any,
   apt: subIn("list", "show", "policy", "search"), "apt-cache": subIn("show", "policy", "search", "showpkg", "depends", "rdepends"),
-  uptime: any, free: any, df: any,
+  opkg: subIn("list", "list-installed", "list-upgradable", "info", "status", "files", "search", "whatdepends"),
+  apk: subIn("info", "list", "policy", "search", "version"),
+  snap: subIn("list", "info", "services", "version", "connections", "changes", "tasks"),
+  pip: (w) => versionOnly(w) || subIn("list", "show", "freeze")(w), pip3: (w) => versionOnly(w) || subIn("list", "show", "freeze")(w),
 };
-// What may follow `lan-ssh` in an auto-approved command: plain words only (like PLAIN_REST), because the device's shell
-// reads the words again. No quotes, globs, ~ or $: the device would see a second command, or names from this sandbox.
-const SSH_PLAIN = /^[A-Za-z0-9 _.,:=@%+/-]+$/;
-/** `lan-ssh [-l user] [--login NAME] <device> <read-only command>`. --sudo (root on the device) always asks. */
-function sshPartOk(part) {
-  const rest = part.slice("lan-ssh ".length);
-  if (!part.startsWith("lan-ssh ") || !SSH_PLAIN.test(rest)) return false;
-  const w = rest.split(" ");
+// Opening some files does something, or hands over everything private at once, whoever asks: a watchdog reboots the
+// device unless it's fed, reading /proc/kmsg or a trace_pipe takes the messages from whoever reads them, reading a
+// process's /proc/<pid>/fd/N takes what was sent to it (a pipe, a socket), debugfs files may act on a read, and a raw
+// disk or memory holds every file there. So these ask: a watchdog, a memory image, a process's open files, trace_pipe or
+// debugfs, whatever the command; a path through a folder named dev (/dev/..., /proc/1/root/dev/...), except a disk named
+// to the tools that look at disks (smartctl, fdisk -l, lsblk...), and anything there to ls or stat, which don't open
+// what they look at.
+const NEVER_OPEN = /watchdog|trace_pipe|^\/sys\/kernel\/debug(\/|$)|^\/proc\/(kcore|kmsg|[^/]+(\/task\/[^/]+)?\/(mem|pagemap|fd\/.*))$/;
+const DISK = /^\/dev\/(sd|hd|vd|xvd|nvme|mmcblk|md|dm-|mapper\/|disk\/|sg|sr|loop|zd|nbd|bcache)[\w/.:+-]*$/;
+const DISK_TOOLS = new Set(["smartctl", "fdisk", "lsblk", "mdadm", "btrfs", "findmnt", "df", "lvs", "vgs", "pvs", "lvdisplay", "vgdisplay", "pvdisplay"]);
+const LOOKS_ONLY = new Set(["ls", "stat", "readlink", "realpath", "namei", "lsattr", "getfacl", "basename", "dirname", "echo", "printf"]);
+function opensOk(name, args) {
+  return args.every((x) => pathsOf(x).every((p) => {
+    const n = path.posix.normalize(p);
+    if (NEVER_OPEN.test(n)) return false;
+    if (!p.includes("/") || !n.split("/").includes("dev")) return true; // "dev" alone is a name: docker logs dev
+    return LOOKS_ONLY.has(name) || (DISK_TOOLS.has(name) && DISK.test(n));
+  }));
+}
+// What a device's shell might treat specially even inside quotes (Windows' cmd ignores single quotes, PowerShell runs
+// $(...) in double ones): none of it may appear in an auto-approved remote command, quoted or not, and | only as a pipe.
+// ( ) { } only inside quotes (docker ps --format '{{.Names}}'): splitPipeline refuses them outside.
+const REMOTE_SPECIAL = /[;&<>$`\n\r]/;
+/**
+ * What `lan-ssh` sends the device once this sandbox's shell has read the command: { remote: the words after the device,
+ * joined with spaces (bin/lan-ssh.mjs), sudo: whether it runs as root (--sudo NAME: the gateway runs it with
+ * `sudo -- sh -c` there) }. Null unless it's `lan-ssh [-l user] [--login NAME] [--sudo NAME] <device> <words...>`, with
+ * no word this shell would expand (a glob, ~).
+ */
+function sshRemote(part) {
+  const ws = words(part);
+  if (ws[0]?.text !== "lan-ssh" || ws.some((x) => x.glob || x.tilde)) return null;
+  const w = ws.slice(1).map((x) => x.text);
+  let sudo = false;
   while (w[0]?.startsWith("-")) {
     const flag = w.shift();
     if (flag === "--") break;
-    if (!/^(-l|--user|--login)(=|$)/.test(flag)) return false; // --sudo, or anything lan-ssh doesn't know
-    if (!flag.includes("=") && !w.shift()) return false;
+    if (!/^(-l|--user|--login|--sudo)(=|$)/.test(flag)) return null; // anything lan-ssh doesn't know
+    if (flag.includes("=") ? !flag.slice(flag.indexOf("=") + 1) : !w.shift()) return null; // lan-ssh refuses an empty value too
+    if (flag.startsWith("--sudo")) sudo = true;
   }
-  const [device, name, ...args] = w;
-  if (!device || !name) return false;
-  const check = Object.hasOwn(REMOTE_READ_ONLY, name) ? REMOTE_READ_ONLY[name] : null;
-  return !!check && check(args) && ![name, ...args].some((x) => PRIVATE_WORD.test(x));
+  const [device, ...rest] = w;
+  return device && rest.length ? { remote: rest.join(" "), sudo } : null;
+}
+// Read-only, but not as root: run with sudo they write caches and logs in the home folder of the user signed in (sudo
+// keeps HOME on some systems), owned by root, and the user's own commands fail there afterwards. None needs root to read.
+const NOT_AS_ROOT = new Set([...Object.keys(VERSIONS), "pip", "pip3", "kubectl", "helm", "podman"]);
+/**
+ * Whether the device's shell, reading this text, only runs read-only commands: one command or a pipeline of them
+ * (`journalctl -u nginx | grep -i error | tail -n 20`), each in REMOTE_READ_ONLY with arguments that pass its check,
+ * no glob or ~ the device would expand, nothing private (PRIVATE_WORD) and nothing that acts when opened (opensOk).
+ */
+function remoteReadOnly(remote, sudo = false) {
+  if (REMOTE_SPECIAL.test(remote) || PRIVATE_WORD.test(remote)) return false;
+  const parts = splitPipeline(remote);
+  return !!parts && parts.every((part) => {
+    const ws = words(part);
+    if (!ws.length || ws.some((x) => x.glob || x.tilde || x.text.includes("|"))) return false;
+    const [name, ...args] = ws.map((x) => x.text);
+    const check = Object.hasOwn(REMOTE_READ_ONLY, name) && !(sudo && NOT_AS_ROOT.has(name)) ? REMOTE_READ_ONLY[name] : null;
+    return !!check && check(args) && ![name, ...args].some((x) => PRIVATE_WORD.test(x)) && opensOk(name, args);
+  });
+}
+/**
+ * `lan-ssh [-l user] [--login NAME] [--sudo NAME] <device> <read-only command or pipeline>`. As root (--sudo) the same
+ * checks hold, as they do for an agent that signs in as root: it reads more, never anything named private, and nothing
+ * that writes or acts when opened.
+ */
+function sshPartOk(part) {
+  const r = sshRemote(part);
+  return r != null && remoteReadOnly(r.remote, r.sudo);
 }
 // curl options that only shape a read: what to print, how long to wait, which headers to send. Not -o/-O/-D/-c (write
 // files), -d/-F/-T/-X/--json (another method or an upload), -K (a config file), -x/--noproxy (around the gateway),
@@ -296,16 +432,17 @@ function curlPartOk(part) {
  * Whether a command only reads, and what it needs to: { lan: "none" | "read" | "full" } or null (ask the human).
  * Every part of the pipeline is one of:
  *   - a READ_ONLY command in the agent's own folder (isReadOnly)
- *   - `lan-ssh <device> <command>` where the command only reads on the device (REMOTE_READ_ONLY) and names nothing
- *     private (PRIVATE_WORD), without --sudo. It needs full LAN access (the gateway runs ssh only for a device granted
- *     with full access), and the token can do nothing but this text, which was checked word by word
+ *   - `lan-ssh <device> <command>` where the command, or each part of a quoted pipeline, only reads on the device
+ *     (REMOTE_READ_ONLY) and names nothing private (PRIVATE_WORD), as root too with --sudo (remoteReadOnly). It needs full LAN
+ *     access (the gateway runs ssh only for a device granted with full access), and the token can do nothing but this
+ *     text, which was checked word by word, as this sandbox's shell and then the device's would read it
  *   - `lan curl <read options> http://<device>/...`: read LAN access (GET, HEAD, OPTIONS only, at the gateway)
  * The gateway still lets a command reach only the devices you granted this agent: this never adds a device.
  */
 export function readOnlyApproval(cmd, agent, workspaces = "/workspaces", local = null) {
   const s = String(cmd ?? "").trim();
   if (!s || NEVER.test(s)) return null;
-  const parts = pipelineParts(s);
+  const parts = splitPipeline(s); // as the shell reads it, nothing collapsed
   if (!parts) return null;
   const home = `${workspaces}/${agent}`;
   let localReal = null;

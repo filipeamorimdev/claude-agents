@@ -10,7 +10,6 @@ data/
 
 # Node
 app/node_modules/
-app/package-lock.json
 
 # Deploy zips
 *.zip

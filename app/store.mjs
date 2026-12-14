@@ -926,8 +926,13 @@ export function openStore(file) {
       // The agent's folder as this container sees it (next to the database), so symlinks out of it are caught too.
       const local = path.join(path.dirname(path.resolve(file)), "workspaces", agent);
       if (!r) {
-        const ro = store.get(agent)?.readOnlyCommands ? readOnlyApproval(cmd, agent, "/workspaces", local) : null;
-        return ro ? { rules: [], lan: ro.lan, readOnly: true } : null;
+        const a = store.get(agent);
+        const ro = a?.readOnlyCommands ? readOnlyApproval(cmd, agent, "/workspaces", local) : null;
+        if (ro) return { rules: [], lan: ro.lan, readOnly: true };
+        // The Bash grant (the human's, from the CLI): any command, without asking, unless Bash is set to "ask first".
+        // Still in the sandbox, and never with the human's network: the grant gives none.
+        if (a?.tools?.includes("Bash") && ruleFor(store.rules(agent), "Bash") !== "ask") return { rules: [], lan: "none", bash: true };
+        return null;
       }
       return { rules: rules.filter((x) => r.rules.includes(x.id)), lan: r.lan };
     },

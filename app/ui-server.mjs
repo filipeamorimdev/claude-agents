@@ -9,8 +9,9 @@ import http from "node:http";
 import https from "node:https";
 import crypto from "node:crypto";
 import { readFile, writeFile, mkdir, stat } from "node:fs/promises";
-import { createReadStream } from "node:fs";
+import { createReadStream, readFileSync } from "node:fs";
 import path from "node:path";
+import os from "node:os";
 import { fileURLToPath } from "node:url";
 import { LOG_KINDS, SHELL_TOOL, MODELS, CLAUDE_MODELS, OPENAI_MODELS, EFFORTS, GRANTABLE_BUILTINS, BASE_TOOLS, WRITE_TOOL_NAMES, turnsFor, diff, validateAgent, ruleKeyValid, hashToken } from "./store.mjs";
 import { codexReady } from "./codex.mjs";
@@ -25,6 +26,11 @@ import QRCode from "qrcode";
 
 const UI_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "ui");
 const UI_FILE = path.join(UI_DIR, "index.html");
+// Which build is running, shown in the chat's bottom-right corner to check a redeploy took.
+// app/Dockerfile writes it into the image; a checkout run with node has none.
+const BUILD = (() => {
+  try { return JSON.parse(readFileSync(path.join(UI_DIR, "..", "version.json"), "utf8")); } catch { return { version: "dev" }; }
+})();
 // Served without login: nothing private in them. The service worker must sit at the root to cover the whole app.
 const STATIC = {
   "/sw.js": { file: "sw.js", type: "text/javascript; charset=utf-8" },
@@ -51,6 +57,33 @@ const QR_MAX = 50;                  // QR codes waiting at once (the unauthentic
 const QR_CODE_RE = "([a-f0-9]{32})";
 const LIVE_INPUTS = new Set(["click", "drag", "scroll", "type", "key", "back", "reload", "tab", "close-tab"]);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// ---------- the stack's own containers are never the chat's clients ----------
+// The app shares its networks with the command sandbox and the agents' browsers, so an approved command or a page could
+// call the chat's open endpoints (sign-in, QR sign-in, webhooks) from inside. Those networks (STACK_SUBNETS, from
+// compose.yaml; else every network this container is on) reach the chat only through their gateway: the published
+// port and the host itself. Every other address on them is another container of this stack, and is refused.
+// (A reverse proxy should reach the chat through the published port, or a network of its own.)
+const ipv4 = (a) => {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(String(a ?? "").replace(/^::ffff:/, ""));
+  return m && m.slice(1).every((o) => Number(o) <= 255) ? m.slice(1).reduce((n, o) => n * 256 + Number(o), 0) : null;
+};
+/** "172.30.0.0/24" → { net, mask, gateway } (Docker gives a network's first address to its gateway). */
+export function subnet(cidr) {
+  const [ip, bits] = String(cidr).trim().split("/");
+  const n = ipv4(ip), b = Number(bits);
+  if (n === null || !Number.isInteger(b) || b < 8 || b > 30) return null;
+  const mask = (0xffffffff << (32 - b)) >>> 0, net = (n & mask) >>> 0;
+  return { net, mask, gateway: net + 1 };
+}
+const STACK_NETS = (process.env.STACK_SUBNETS ? process.env.STACK_SUBNETS.split(",")
+  : Object.values(os.networkInterfaces()).flat().filter((i) => i?.family === "IPv4" && !i.internal).map((i) => i.cidr)).map(subnet).filter(Boolean);
+/** Whether an address is another container on the stack's networks (not their gateway: the host, the published port). */
+export function fromStack(address, nets = STACK_NETS) {
+  const n = ipv4(address);
+  return n !== null && nets.some((x) => ((n & x.mask) >>> 0) === x.net && n !== x.gateway);
+}
+const refusedStack = new Set(); // addresses already logged
 
 export function startUi({ store, engine, dataDir, bus, port, password, log, tls = null }) {
   // ---------- auth ----------
@@ -314,6 +347,7 @@ export function startUi({ store, engine, dataDir, bus, port, password, log, tls 
       efforts: Object.fromEntries(Object.keys(EFFORTS).map((k) => [k, turnsFor(k)])),
       devices: store.devices().map(deviceView),
       vapidKey: vapidKeys(store).publicKey,
+      build: BUILD,
     });
   });
 
@@ -1088,6 +1122,11 @@ export function startUi({ store, engine, dataDir, bus, port, password, log, tls 
   async function handle(req, res) {
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Referrer-Policy", "no-referrer");
+    if (fromStack(req.socket.remoteAddress)) {
+      const ip = String(req.socket.remoteAddress).replace(/^::ffff:/, "");
+      if (!refusedStack.has(ip)) { refusedStack.add(ip); log("ui", `refused a request from ${ip}, one of the stack's own containers (the command sandbox, a browser page...)`); }
+      return send(res, 403, { error: "The chat doesn't take requests from the stack's own containers" });
+    }
     // Anyone can send any request line (e.g. "GET //"): one the URL parser rejects is a bad request, not a crash.
     let url;
     try { url = new URL(req.url, "http://x"); } catch { return send(res, 400, { error: "bad request" }); }

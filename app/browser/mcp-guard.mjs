@@ -26,7 +26,11 @@
 // else there. The guard asks the LAN gateway for that list (LAN_PROXY_URL, on a network only the gateway and this
 // container share), and gives each browser a proxy setting that sends exactly those addresses to a small forwarder here,
 // which hands them to the gateway in the agent's name. The gateway checks the device, the mode and logs each request.
-// Every other address goes out directly, as before; navigation.cjs still refuses every other private address.
+// Every other private address goes nowhere, whether a page names it or a name resolves to it (pacFor); public ones go out directly.
+//
+// Chromium's own sandbox is on when the container allows it (user namespaces: BROWSER_SECCOMP in compose.yaml), so a page
+// that breaks the renderer is still locked away from the logins, the profiles and this guard. And a login is typed only
+// into a field on its own site (navigation.cjs), never into another site's frame inside an allowed page.
 //
 // How it presents itself: each browser runs headed, as on a desktop, on a virtual screen of its own (Xvfb, from the
 // browser image; BROWSER_SCREEN, 1366x768 by default), in the human's languages and timezone (BROWSER_LOCALE,
@@ -67,8 +71,12 @@ const MAX_BROWSERS = Number(process.env.BROWSER_MAX_AGENTS || 3);
 const IDLE_MS = Number(process.env.BROWSER_IDLE_MINUTES || 30) * 60_000;
 const FIRST_PORT = 8940;
 const AGENT_RE = /^[a-z0-9][a-z0-9-]{1,30}[a-z0-9]$/; // AGENT_NAME_RE in app/logins.mjs: also a safe folder name
-const SERVER_ARGS = process.argv.slice(2);
 const log = (msg) => console.log(`${new Date().toISOString()} [guard] ${msg}`);
+// The guard decides these, whatever an older compose.yaml passes: Chromium's sandbox (below), and the servers' Host
+// check, which stays on: each server listens on 127.0.0.1 and accepts only the Host the guard sends, 127.0.0.1:port
+// (left to itself it would accept only localhost:port), so a page that points a name at it is refused.
+const SERVER_ARGS = process.argv.slice(2).filter((a, i, all) => !/^--(no-)?sandbox$/.test(a) && !/^--allowed-hosts(=|$)/.test(a)
+  && all[i - 1] !== "--allowed-hosts");
 
 // ---------- how the browser presents itself ----------
 
@@ -92,8 +100,32 @@ const LANGUAGES = [...new Set([LOCALE, LOCALE.split("-")[0], "en-US", "en"])].jo
 const SERVER_OPTS = HEADED ? SERVER_ARGS.filter((a) => a !== "--headless") : SERVER_ARGS;
 // Headed: a real window and its own user agent; Playwright overrides neither, nor the languages (its locale option
 // would cut them to one). Headless: the ordinary user agent and the locale, as before.
-const contextOptions = HEADED ? { viewport: null, timezoneId: TIMEZONE }
-  : { locale: LOCALE, timezoneId: TIMEZONE, ...(USER_AGENT ? { userAgent: USER_AGENT } : {}) };
+// Service workers are off: their requests don't go through the page rules (navigation.cjs).
+const contextOptions = { serviceWorkers: "block", ...(HEADED ? { viewport: null, timezoneId: TIMEZONE }
+  : { locale: LOCALE, timezoneId: TIMEZONE, ...(USER_AGENT ? { userAgent: USER_AGENT } : {}) }) };
+
+/**
+ * Whether Chromium's own sandbox starts here. It keeps each page's renderer in a jail of its own (namespaces, and a
+ * system-call filter far stricter than Docker's), so a page that breaks Chromium can't read the logins, the other
+ * agents' profiles or reach this guard. It needs user namespaces, which Docker's default seccomp profile blocks: the
+ * browser service runs with BROWSER_SECCOMP (compose.yaml), "unconfined" by default. Without them it falls back to
+ * no sandbox and says so on every start. BROWSER_SANDBOX=off turns it off on purpose.
+ */
+const SANDBOX = (() => {
+  if (process.env.BROWSER_SANDBOX === "off") { log("WARNING: Chromium's sandbox is off (BROWSER_SANDBOX=off)"); return false; }
+  const dir = `/tmp/guard-sandbox-check-${process.pid}`;
+  try {
+    const out = execFileSync(CHROMIUM, ["--headless", "--disable-gpu", "--no-first-run", `--user-data-dir=${dir}`, "--dump-dom", "data:text/html,<p>sandboxed</p>"],
+      { encoding: "utf8", timeout: 30_000, stdio: ["ignore", "pipe", "pipe"] });
+    if (out.includes("sandboxed")) { log("Chromium's sandbox is on"); return true; }
+  } catch (e) {
+    const why = String(e.stderr ?? e.message).split("\n").find((l) => /sandbox|namespace/i.test(l)) ?? e.message;
+    log(`Chromium can't start its sandbox here: ${why.slice(0, 300)}`);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+  log("WARNING: the browsers run WITHOUT Chromium's sandbox. Set BROWSER_SECCOMP=unconfined on the browser service (compose.yaml) " +
+    "and make sure the host allows unprivileged user namespaces (on Ubuntu 23.10+: AppArmor's userns restriction).");
+  return false;
+})();
 /** Chromium flags both kinds of browser share. */
 const presentation = () => HEADED
   ? [`--lang=${LOCALE}`, `--accept-lang=${LANGUAGES}`, "--window-position=0,0", `--window-size=${SCREEN_W},${SCREEN_H}`,
@@ -124,8 +156,18 @@ const loginsFile = (agent) => `${SECRETS}/agents/${agent}.env`;
 /** The sites pages may open: the stack's BROWSER_ALLOWED_ORIGINS plus those you allowed in the chat. */
 const sites = () => [process.env.BROWSER_ALLOWED_ORIGINS ?? "", ...read(`${SECRETS}/origins`).split("\n")]
   .flatMap((s) => s.split(";")).map((s) => s.trim()).filter(Boolean).join(";");
-/** Changes when the agent's logins, the sites or its devices do. */
-const stamp = (agent) => crypto.createHash("sha256").update(`${read(loginsFile(agent))}\0${sites()}\0${JSON.stringify(devicesOf(agent))}`).digest("hex");
+/**
+ * The site of each login the agent holds, { NAME: "https://www.olx.pt" }, from the vault ("" for one without a site).
+ * navigation.cjs types a login only into a field on that site (its domain, subdomains included).
+ */
+const loginSites = (agent) => {
+  let all = {};
+  try { all = JSON.parse(read(`${SECRETS}/login-sites.json`) || "{}"); } catch { all = {}; }
+  const held = read(loginsFile(agent)).split("\n").map((l) => /^([A-Za-z_][A-Za-z0-9_]*)=/.exec(l)?.[1]).filter(Boolean);
+  return Object.fromEntries(held.map((n) => [n, typeof all[n] === "string" ? all[n] : ""]));
+};
+/** Changes when the agent's logins (or their sites), the sites or its devices do. */
+const stamp = (agent) => crypto.createHash("sha256").update(`${read(loginsFile(agent))}\0${sites()}\0${JSON.stringify(devicesOf(agent))}\0${JSON.stringify(loginSites(agent))}`).digest("hex");
 
 // ---------- devices on your network (the LAN gateway) ----------
 
@@ -173,10 +215,35 @@ function lanForwarder(agent, port) {
   return new Promise((resolve, reject) => server.once("error", reject).listen(port, "127.0.0.1", () => resolve(server)));
 }
 
-/** A proxy setting (PAC) that sends only these hosts to the forwarder; everything else goes out directly. */
-function pacFor(devices, port) {
+/**
+ * Every browser's proxy setting (PAC), which Chromium asks for every request (pages, frames, workers, WebSockets):
+ * the agent's devices go to its forwarder (the LAN gateway checks them); any other address on a private network, this
+ * container or the stack goes to a proxy that isn't there (no fallback), and that by name too: a name is resolved and
+ * each of its addresses checked, so 127.0.0.1.nip.io or a name pointing at the vault is refused like the address
+ * itself; the rest goes out directly. Run with --proxy-bypass-list=<-loopback>, or Chromium would skip it for loopback.
+ */
+function pacFor(devices = [], port = 0) {
   const hosts = JSON.stringify([...new Set(devices.map((d) => d.host))]);
-  const pac = `function FindProxyForURL(url, host) { return ${hosts}.indexOf(host) >= 0 ? "PROXY 127.0.0.1:${port}" : "DIRECT"; }`;
+  const pac = `function FindProxyForURL(url, host) {
+  if (${hosts}.indexOf(host) >= 0) return "PROXY 127.0.0.1:${port}";
+  var no = "PROXY 127.0.0.1:9";
+  if (isPlainHostName(host) || host.indexOf(":") >= 0 || /\\.(localhost|local|internal|lan|home\\.arpa)$/.test(host)) return no;
+  var ips = typeof dnsResolveEx === "function" ? dnsResolveEx(host) : dnsResolve(host);
+  if (!ips) return no;
+  ips = String(ips).split(";");
+  for (var i = 0; i < ips.length; i++) {
+    var ip = ips[i].toLowerCase();
+    if (!ip) continue;
+    if (ip.indexOf(":") >= 0) {
+      if (ip === "::" || ip === "::1" || /^(fc|fd|fe[89ab])/.test(ip) || /^::ffff:/.test(ip) || /^64:ff9b:/.test(ip)) return no;
+      continue;
+    }
+    if (isInNet(ip, "10.0.0.0", "255.0.0.0") || isInNet(ip, "172.16.0.0", "255.240.0.0") || isInNet(ip, "192.168.0.0", "255.255.0.0")
+      || isInNet(ip, "127.0.0.0", "255.0.0.0") || isInNet(ip, "169.254.0.0", "255.255.0.0") || isInNet(ip, "100.64.0.0", "255.192.0.0")
+      || isInNet(ip, "0.0.0.0", "255.0.0.0") || isInNet(ip, "198.18.0.0", "255.254.0.0") || isInNet(ip, "224.0.0.0", "224.0.0.0")) return no;
+  }
+  return "DIRECT";
+}`;
   return `data:application/x-ns-proxy-autoconfig;base64,${Buffer.from(pac).toString("base64")}`;
 }
 
@@ -237,18 +304,19 @@ function start(agent, after) {
       b.lanPort = await freePort();
       b.lan = await lanForwarder(agent, b.lanPort);
       if (b.stopped) throw new Error("stopped before it started");
-      args.push(`--proxy-pac-url=${pacFor(devices, b.lanPort)}`);
     }
-    writeFileSync(config, JSON.stringify({ browser: { launchOptions: { args }, contextOptions } }));
+    args.push(`--proxy-pac-url=${pacFor(devices, b.lanPort)}`, "--proxy-bypass-list=<-loopback>");
+    writeFileSync(config, JSON.stringify({ browser: { launchOptions: { args, chromiumSandbox: SANDBOX }, contextOptions } }));
     // Chromium's lock names the container it ran in: after the container is recreated (an update, a crash) it would
     // refuse the profile as "in use". Only this guard opens it, and the agent's last browser has exited by now.
     for (const f of ["SingletonLock", "SingletonCookie", "SingletonSocket"]) rmSync(`${PROFILES}/${agent}/${f}`, { force: true });
-    b.child = spawn(process.execPath, [CLI, ...SERVER_OPTS, `--port=${b.port}`, "--host=127.0.0.1", `--config=${config}`,
+    b.child = spawn(process.execPath, [CLI, ...SERVER_OPTS, `--port=${b.port}`, "--host=127.0.0.1", `--allowed-hosts=127.0.0.1:${b.port}`, `--config=${config}`,
       `--user-data-dir=${PROFILES}/${agent}`, `--output-dir=${SHOTS}/${agent}`, "--init-page=/guard/navigation.cjs",
-      ...(existsSync(file) ? [`--secrets=${file}`] : [])], { env: { ...process.env, ...(b.screen ? { DISPLAY: b.screen.display } : {}), TZ: TIMEZONE, BROWSER_SITES: sites(), BROWSER_LAN: JSON.stringify(devices) }, stdio: ["ignore", "inherit", "inherit"] });
+      ...(existsSync(file) ? [`--secrets=${file}`] : [])], { env: { ...process.env, ...(b.screen ? { DISPLAY: b.screen.display } : {}), TZ: TIMEZONE, BROWSER_SITES: sites(),
+      BROWSER_LAN: JSON.stringify(devices), BROWSER_LOGIN_SITES: JSON.stringify(loginSites(agent)) }, stdio: ["ignore", "inherit", "inherit"] });
     b.exited = new Promise((resolve) => b.child.once("exit", resolve));
     b.exited.then(() => { if (browsers.get(agent) === b) browsers.delete(agent); });
-    log(`started ${agent}'s browser (${HEADED ? `headed on a ${SCREEN_W}x${SCREEN_H} screen` : "headless"}, ${LOCALE}, ${TIMEZONE}) with ${logins} login(s)${devices.length ? ` and ${devices.length} device(s) on your network` : ""}`);
+    log(`started ${agent}'s browser (${HEADED ? `headed on a ${SCREEN_W}x${SCREEN_H} screen` : "headless"}, ${LOCALE}, ${TIMEZONE}${SANDBOX ? "" : ", WITHOUT Chromium's sandbox"}) with ${logins} login(s)${devices.length ? ` and ${devices.length} device(s) on your network` : ""}`);
     return answers(b);
   })();
   b.ready.catch((e) => { if (!b.stopped) { log(`${agent}'s browser: ${e.message}`); stop(agent, b); } });
@@ -293,16 +361,8 @@ setInterval(() => {
 
 const HANDS_IDLE_MS = 3 * 60_000; // the human stopped touching it this long ago: the agent may have it back
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-// Nothing on your network or in this container: private addresses go to a proxy that isn't there (no fallback).
-const HANDS_PAC = `data:application/x-ns-proxy-autoconfig;base64,${Buffer.from(`function FindProxyForURL(url, host) {
-  var no = "PROXY 127.0.0.1:9";
-  if (isPlainHostName(host) || /\\.(localhost|local|internal|lan|home\\.arpa)$/.test(host)) return no;
-  var ip = dnsResolve(host);
-  if (!ip || isInNet(ip, "10.0.0.0", "255.0.0.0") || isInNet(ip, "172.16.0.0", "255.240.0.0") || isInNet(ip, "192.168.0.0", "255.255.0.0")
-    || isInNet(ip, "127.0.0.0", "255.0.0.0") || isInNet(ip, "169.254.0.0", "255.255.0.0") || isInNet(ip, "100.64.0.0", "255.192.0.0")
-    || isInNet(ip, "0.0.0.0", "255.0.0.0")) return no;
-  return "DIRECT";
-}`).toString("base64")}`;
+// Nothing on your network or in this container, not even the agent's devices (the human browses the web here).
+const HANDS_PAC = pacFor();
 
 /** Hands the agent's profile to plain Chromium, on the page the agent left. Its Playwright server stops meanwhile. */
 function handsOn(agent) {
@@ -320,7 +380,7 @@ function handsOn(agent) {
     h.screen = await virtualScreen();
     if (h.stopped) throw new Error("stopped before it started");
     for (const f of ["SingletonLock", "SingletonCookie", "SingletonSocket"]) rmSync(`${PROFILES}/${agent}/${f}`, { force: true });
-    h.child = spawn(CHROMIUM, [...(HEADED ? [] : ["--headless", "--window-size=1280,720"]), "--no-sandbox", `--user-data-dir=${PROFILES}/${agent}`,
+    h.child = spawn(CHROMIUM, [...(HEADED ? [] : ["--headless", "--window-size=1280,720"]), ...(SANDBOX ? [] : ["--no-sandbox"]), `--user-data-dir=${PROFILES}/${agent}`,
       `--remote-debugging-port=${h.cdp}`, "--remote-debugging-address=127.0.0.1", ...presentation(),
       `--proxy-pac-url=${HANDS_PAC}`, "--proxy-bypass-list=<-loopback>", "--no-first-run", "--no-default-browser-check", url],
       { env: { ...process.env, ...(h.screen ? { DISPLAY: h.screen.display } : {}), TZ: TIMEZONE }, stdio: "ignore" });

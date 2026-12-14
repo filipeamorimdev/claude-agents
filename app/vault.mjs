@@ -12,9 +12,9 @@
 //     asked for grants it to that agent; the chat UI changes the rest.
 //   - it writes the decrypted logins to the in-memory folder it shares with the browser, one file per agent
 //     with only the logins granted to it (agents/<agent>.env, Playwright's --secrets dotenv file), plus the
-//     sites and the grants. The browser runs a separate browser for each agent with that agent's file and
-//     restarts it when the file or the sites change; its guard (app/browser/mcp-guard.mjs) reads the grants
-//     on every call
+//     sites, the grants and each login's site. The browser runs a separate browser for each agent with that agent's
+//     file and restarts it when the file or the sites change; its guard (app/browser/mcp-guard.mjs) reads the grants
+//     on every call, and types a login only into a field on that login's own site (app/browser/navigation.cjs)
 //   - a login whose site is a device on your network (http://IP:PORT) is also written, for each agent it's granted to,
 //     to the in-memory folder it shares with the LAN gateway (LAN_LOGINS_OUT, <agent>.json): `lan-ssh` signs in to that
 //     device (same IP) with it as an ssh password. The gateway runs ssh itself: the agent still never sees the value
@@ -66,7 +66,17 @@ const open = (name, { iv, tag, data }) => {
 /** { logins: { NAME: { site, updatedAt, iv, tag, data } }, sites: [rule], grants: { NAME: [agent] } } */
 const vault = existsSync(STORE) ? JSON.parse(readFileSync(STORE, "utf8")) : { logins: {}, sites: [] };
 vault.grants ??= {};
-vault.siteNotes ??= {}; // rule -> what the browser opens it for (yours, shown in the agents' details)
+vault.siteNotes ??= {}; // domain -> what the browser opens it for (yours, shown in the agents' details)
+// Sites are main domains (olx.pt opens it and every subdomain). Older entries (https://www.olx.pt, *.olx.pt) become theirs, once.
+let migrated = false;
+{
+  const sites = [...new Set(vault.sites.map(siteRule).filter(Boolean))];
+  const notes = {};
+  for (const [rule, note] of Object.entries(vault.siteNotes)) { const d = siteRule(rule); if (d && note && !notes[d]) notes[d] = note; }
+  if (sites.join() !== vault.sites.join() || JSON.stringify(notes) !== JSON.stringify(vault.siteNotes)) {
+    vault.sites = sites; vault.siteNotes = notes; migrated = true;
+  }
+}
 const NOTE_MAX = 200;
 const cleanNote = (n) => String(n ?? "").replace(/\s+/g, " ").trim().slice(0, NOTE_MAX);
 const persist = () => {
@@ -78,7 +88,7 @@ const persist = () => {
 const stackLogins = Object.fromEntries((process.env.BROWSER_SECRETS ?? "").split(";").map((p) => p.trim()).filter(Boolean)
   .map((p) => [p.slice(0, p.indexOf("=")).trim(), p.slice(p.indexOf("=") + 1).trim().replace(/^(['"`])([\s\S]*)\1$/, "$2")])
   .filter(([name]) => name));
-const stackSites = (process.env.BROWSER_ALLOWED_ORIGINS ?? "").split(";").map((s) => s.trim()).filter(Boolean);
+const stackSites = [...new Set((process.env.BROWSER_ALLOWED_ORIGINS ?? "").split(";").map(siteRule).filter(Boolean))];
 
 // ---------- what the browser reads ----------
 
@@ -116,6 +126,8 @@ function publish() {
   writeIfChanged("origins", vault.sites.map((s) => `${s}\n`).join(""));
   // Every name the browser knows, with the agents that may type it (an empty list: nobody).
   writeIfChanged("grants.json", JSON.stringify(Object.fromEntries(Object.keys(values).map((n) => [n, vault.grants[n] ?? []]))));
+  // The site each login is for ("" for the stack's): the browser types it only into fields on that site (navigation.cjs).
+  writeIfChanged("login-sites.json", JSON.stringify(Object.fromEntries(Object.keys(values).map((n) => [n, vault.logins[n]?.site ?? ""]))));
   publishDeviceLogins(values);
 }
 
@@ -225,7 +237,7 @@ async function handle(req, res) {
     if (add != null) {
       const rule = siteRule(add);
       if (!rule && deviceOf(add)) fail(400, `${add} is a device on your network: ask the agent in its chat: it asks you for access to it there`);
-      if (!rule) fail(400, `“${add}” isn't a website: use an address like https://www.vinted.pt, a host like vinted.pt, or *.vinted.pt`);
+      if (!rule) fail(400, `“${add}” isn't a website: use its domain, like vinted.pt (it opens every address under it too)`);
       if (!vault.sites.includes(rule) && !stackSites.includes(rule)) {
         if (vault.sites.length >= MAX_SITES) fail(400, `At most ${MAX_SITES} sites`);
         vault.sites.push(rule);
@@ -249,6 +261,7 @@ async function handle(req, res) {
   send(res, 404, { error: "not found" });
 }
 
+if (migrated) { persist(); log(`sites are domains now: ${vault.sites.join(", ") || "none"}`); }
 publish();
 http.createServer((req, res) => handle(req, res).catch((e) => {
   // Never echo a request body: it may hold a value.
