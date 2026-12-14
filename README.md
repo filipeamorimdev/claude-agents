@@ -318,6 +318,10 @@ stores them encrypted (AES-256-GCM) in `DATA_DIR/vault`, which no other containe
 
 - **Add or change them in the chat**: the key icon next to the bell (or `/logins`). You type the value
   there and it goes straight to the vault; it never enters the database, the logs or an agent's context.
+- **See one again with Show**, next to it there. It asks for your password (`UI_PASSWORD`), then that device
+  shows logins without asking for 5 minutes. A value stays on screen for 30 seconds, and the log notes each
+  one you showed (its name, never the value). Agents have no way to do this: the vault answers only the app's
+  signed calls, the client their tools use has no such call, and their browsers have no chat session.
 - **Agents ask when they need one.** An agent that has to sign in somewhere new calls `request_login`:
   a form appears under its reply with the fields that site needs (e.g. Email, Password). Save it and
   the agent carries on by itself. The form can also let the browser open that site.

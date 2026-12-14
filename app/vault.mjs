@@ -5,9 +5,11 @@
 //     Encrypted, not hashed: the browser has to type the real value into the site's form.
 //     Only this container mounts /vault (DATA_DIR/vault); the agents' container doesn't.
 //   - its API (internal network only, no published port) saves, lists and deletes logins and the sites
-//     the browser may open, but never returns a value. The chat UI sends what you type straight here.
+//     the browser may open. The chat UI sends what you type straight here. Only one call returns a value:
+//     POST /logins/<NAME>/reveal, for the chat's Show button, which asks for your password first (ui-server.mjs);
+//     the client agents' tools hold has no such call (logins.mjs). It logs the name, never the value.
 //     Every call but /health must be signed with the app's control key (control.mjs): other containers on its
-//     network, and an agent's own commands inside the app's container, can't list, grant or change anything
+//     network, and an agent's own commands inside the app's container, can't list, read, grant or change anything
 //   - each login lists the agents that may use it (grants): no grant, no use. Saving a login an agent
 //     asked for grants it to that agent; the chat UI changes the rest.
 //   - it writes the decrypted logins to the in-memory folder it shares with the browser, one file per agent
@@ -207,6 +209,20 @@ async function handle(req, res) {
     persist(); publish();
     log(`saved ${name}${origin ? ` (${origin})` : ""}${granted.length ? `, for ${granted.join(", ")}` : ""}`);
     return send(res, 200, { ok: true });
+  }
+
+  // One value, for you in the chat (its Show button, after your password). Never in a listing; never logged.
+  const r = url.pathname.match(/^\/logins\/([^/]+)\/reveal$/);
+  if (req.method === "POST" && r) {
+    const name = r[1];
+    if (vault.logins[name]) {
+      let value;
+      try { value = open(name, vault.logins[name]); } catch { fail(409, `${name} can't be decrypted (wrong vault.key?): replace it`); }
+      log(`showed ${name} in the chat`);
+      return send(res, 200, { value });
+    }
+    if (stackLogins[name] != null) { log(`showed ${name} (BROWSER_SECRETS) in the chat`); return send(res, 200, { value: stackLogins[name] }); }
+    fail(404, `No login called ${name}`);
   }
 
   if (req.method === "DELETE" && m) {

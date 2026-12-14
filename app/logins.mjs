@@ -3,7 +3,8 @@
 //
 // A login is a NAME (e.g. VINTED_PASSWORD) and a value. Agents only ever see names: they type a name
 // into a sign-in form and the browser fills in the value. The value goes from the chat UI straight
-// to the vault and never into the database, the logs or an agent's context.
+// to the vault and never into the database, the logs or an agent's context. Only you see one again:
+// the chat's Show button, behind your password (vaultReveal).
 
 export const LOGIN_NAME_RE = /^[A-Z][A-Z0-9_]{1,63}$/;
 export const AGENT_NAME_RE = /^[a-z0-9][a-z0-9-]{1,30}[a-z0-9]$/;
@@ -63,10 +64,11 @@ export async function waitUntilUp(url, ms = 30_000) {
   return false;
 }
 
-/** The vault's API. It never returns a value: list gives names, sites and where each came from. Every call is signed (control.mjs). */
-export function vaultClient(url = process.env.VAULT_URL || "http://vault:8932") {
+const vaultUrl = () => process.env.VAULT_URL || "http://vault:8932";
+/** One signed call to the vault (control.mjs). */
+function vaultCaller(url) {
   const sign = signer();
-  const call = async (method, p, body) => {
+  return async (method, p, body) => {
     const text = body ? JSON.stringify(body) : "";
     const headers = { ...(body ? { "Content-Type": "application/json" } : {}), ...sign(method, p, text) };
     let res;
@@ -79,6 +81,11 @@ export function vaultClient(url = process.env.VAULT_URL || "http://vault:8932") 
     if (!res.ok) throw Object.assign(new Error(data.error || `The vault answered ${res.status}`), { code: res.status < 500 ? res.status : 502 });
     return data;
   };
+}
+
+/** The vault's API. It never returns a value: list gives names, sites and where each came from. Agents' tools hold it (engine.mjs). */
+export function vaultClient(url = vaultUrl()) {
+  const call = vaultCaller(url);
   return {
     /** { logins: [{ name, site, source: "vault"|"stack", updatedAt, agents }], sites: [{ rule, source }] } */
     list: () => call("GET", "/logins"),
@@ -90,4 +97,13 @@ export function vaultClient(url = process.env.VAULT_URL || "http://vault:8932") 
     /** Let the browser open a site, or stop it ({ add } or { remove }: a rule as siteRule takes it). */
     sites: (change) => call("POST", "/sites", change),
   };
+}
+
+/**
+ * One login's value, for the chat's Show button and nothing else (ui-server.mjs, behind your password). Kept apart from
+ * vaultClient, which agents' tools hold, so no tool ever has a way to read a value.
+ */
+export function vaultReveal(url = vaultUrl()) {
+  const call = vaultCaller(url);
+  return async (name) => (await call("POST", `/logins/${name}/reveal`)).value;
 }

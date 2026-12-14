@@ -56,6 +56,8 @@ export function describeEvent(e) {
       return `${e.actor} let ${d.agents?.length ? tools(d.agents) : "no agent"} use ${tools(d.names)}`;
     case "login-delete":
       return `${e.actor} deleted ${tools(d.names)} from the vault`;
+    case "login-reveal":
+      return `${e.actor} showed the value of ${tools(d.names)} in the chat`;
     case "site-allow":
       return `${e.actor} let the browser open ${d.site}`;
     case "site-remove":

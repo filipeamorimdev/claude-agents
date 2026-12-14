@@ -19,7 +19,7 @@ import { describeEvent } from "./events.mjs";
 import { purgeLogs } from "./engine.mjs";
 import { vapidKeys, connect, validateSubscription, sendCode, checkCode, testDevice, deviceView } from "./notify.mjs";
 import { iconPng } from "./icon.mjs";
-import { siteRule, siteAllowed, waitUntilUp, usesLogins, AGENT_NAME_RE, deviceOf } from "./logins.mjs";
+import { siteRule, siteAllowed, waitUntilUp, usesLogins, AGENT_NAME_RE, deviceOf, vaultReveal } from "./logins.mjs";
 import { PRESETS, TARGET_ID_RE, LAN_MODES, validateTarget } from "./lan.mjs";
 import { signer } from "./control.mjs";
 import QRCode from "qrcode";
@@ -55,6 +55,7 @@ const HOOK_RE = /^\/hooks\/([A-Za-z0-9_-]{20,64})$/;
 const QR_TTL_MS = 3 * 60e3;         // how long a sign-in QR code works
 const QR_MAX = 50;                  // QR codes waiting at once (the unauthenticated side can make them)
 const QR_CODE_RE = "([a-f0-9]{32})";
+const REVEAL_UNLOCK_MS = 5 * 60e3;  // after your password, how long that device can show other logins without it
 const LIVE_INPUTS = new Set(["click", "drag", "scroll", "type", "key", "back", "reload", "tab", "close-tab"]);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -880,6 +881,25 @@ export function startUi({ store, engine, dataDir, bus, port, password, log, tls 
     await vault.grant(name, agents);
     store.event("human (ui)", "login-grant", null, { names: [name], agents });
     send(res, 200, { ok: true });
+  });
+  // Show a login's value: yours only. It asks for your password (a session lasts 30 days, and a QR code hands one out),
+  // then that session can show others for REVEAL_UNLOCK_MS without it. The audit log records each one, by name.
+  // Agents have no way here: their browsers have no session, and the client their tools hold can't read a value.
+  const revealUnlocked = new Map(); // session id -> until (ms)
+  const reveal = vaultReveal();
+  route("POST", `/api/logins/${LOGIN}/reveal`, async (req, res, [name]) => {
+    const { password: given = "" } = await json(req);
+    const { sid } = session(req);
+    for (const [s, until] of revealUnlocked) if (until < Date.now()) revealUnlocked.delete(s);
+    if (!revealUnlocked.has(sid)) {
+      if (!given) return send(res, 403, { error: "Type your password to show it", password: true });
+      if (!passwordOk(req, given)) return send(res, 403, { error: "Wrong password", password: true });
+      revealUnlocked.set(sid, Date.now() + REVEAL_UNLOCK_MS);
+    }
+    const value = await reveal(name);
+    store.event("human (ui)", "login-reveal", null, { names: [name] });
+    log("ui", `${name} was shown in the chat`);
+    send(res, 200, { value, unlockedUntil: revealUnlocked.get(sid) });
   });
   route("DELETE", `/api/logins/${LOGIN}`, async (req, res, [name]) => {
     await vault.remove(name);

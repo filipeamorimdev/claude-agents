@@ -67,4 +67,13 @@ test("the vault refuses every unsigned call but /health", async (t) => {
   assert.deepEqual(list.sites.map((s) => s.rule), ["bank.example"]);
   assert.equal((await fetch(`${url}/grants/BANK_PASSWORD`, { method: "POST", headers: json, body: '{"agents":["beta"]}' })).status, 403);
   assert.deepEqual((await v.list()).logins[0].agents, ["alpha"]);
+
+  // A value comes back only from the reveal call, signed, and never through the client agents' tools hold.
+  assert.equal((await fetch(`${url}/logins/BANK_PASSWORD/reveal`, { method: "POST" })).status, 403);
+  assert.ok(!JSON.stringify(await v.list()).includes("secret"));
+  assert.ok(!Object.keys(v).some((k) => /reveal|value|get/i.test(k)), "the agents' vault client can't read a value");
+  const { vaultReveal } = await import("../logins.mjs");
+  const reveal = vaultReveal(url);
+  assert.equal(await reveal("BANK_PASSWORD"), "secret");
+  await assert.rejects(reveal("NO_SUCH_LOGIN"), { code: 404 });
 });

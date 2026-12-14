@@ -224,6 +224,9 @@ body.resizing .dock, body.resizing .main { pointer-events: none; }
 .login-row .desc { color: var(--muted); font-size: 13px; }
 .login-row .row-actions { display: flex; gap: 6px; grid-row: span 2; flex-wrap: wrap; justify-content: flex-end; }
 .login-row .replace { grid-column: 1 / -1; display: flex; gap: 8px; }
+.login-row .reveal { grid-column: 1 / -1; display: grid; gap: 6px; }
+.login-row .reveal > div { display: flex; gap: 8px; }
+.login-row .reveal .value { font-family: var(--font-code); font-size: 13.5px; }
 .chip.site { display: inline-flex; align-items: center; gap: 2px; }
 .grants { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 13px; color: var(--muted); }
 .grants label { display: inline-flex; gap: 5px; align-items: center; border: 1px solid var(--line); border-radius: 8px; padding: 2px 8px; color: var(--ink); cursor: pointer; }
@@ -535,7 +538,7 @@ const api = async (method, url, body, raw) => {
   });
   if (res.status === 401 && url !== "/api/login") { showLogin(); throw new Error("Signed out"); }
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
+  if (!res.ok) throw Object.assign(new Error(data.error || `Request failed (${res.status})`), { status: res.status, data });
   return data;
 };
 const hueOf = (name) => { let x = 0; for (const c of name) x = (x * 31 + c.charCodeAt(0)) >>> 0; return `hsl(${x % 360} 58% 46%)`; };
@@ -634,6 +637,7 @@ const S = {
   attachments: [], progress: {}, running: new Set(), waiting: new Set(), live: new Set(), filter: "",
   pal: null, palIndex: 0, cmdFrom: "search", // command modal: what it offers, the highlighted item, where "/" was typed
   logins: { available: false, logins: [], sites: [] }, // the vault: names and sites only, never values
+  revealUntil: 0,        // until when this device shows a login's value without your password (the server decides)
 };
 const MODEL_LABEL = {
   haiku: "Haiku", sonnet: "Sonnet", opus: "Opus",
@@ -1224,7 +1228,8 @@ function taskCard(t) {
 }
 
 // ---------------- site logins (the vault) ----------------
-// Values go from these fields straight to the vault container; agents only ever see the names.
+// Values go from these fields straight to the vault container; agents only ever see the names. Only you see a value
+// again: Show, after your password, for REVEAL_SHOW_MS.
 const hostOf = (site) => { try { return new URL(site).host; } catch { return site; } };
 // Same matching as the browser: each site is a main domain (olx.pt), which opens it and every subdomain.
 const siteAllowed = (origin) => {
@@ -1272,6 +1277,7 @@ function loginCard(r) {
 function setLoginStatus(id, status) { setCardStatus("logins", id, status); }
 
 const loginsOpen = () => !!$('#drawer-root .drawer[aria-label="Site logins"]');
+const REVEAL_SHOW_MS = 30_000; // how long a value you showed stays on screen
 async function openLoginsDrawer() {
   await loadLogins();
   const v = S.logins, rerender = () => openLoginsDrawer();
@@ -1284,9 +1290,50 @@ async function openLoginsDrawer() {
       onkeydown: (e) => { if (e.key === "Enter") put.click(); } });
     const put = h("button", { class: "btn primary", onclick: () => value.value && act(() => api("PUT", `/api/logins/${l.name}`, { value: value.value }), `${l.name} replaced`) }, "Save");
     const replace = h("div", { class: "replace", hidden: true }, value, put);
+    // Show: the value, from the vault, after your password (then for a few minutes this device doesn't ask again).
+    // Hidden again after REVEAL_SHOW_MS, and never kept anywhere but this field.
+    const pass = h("input", { class: "field", type: "password", autocomplete: "current-password", placeholder: "Your password",
+      "aria-label": `Your password, to show ${l.name}`, onkeydown: (e) => { if (e.key === "Enter") unlock.click(); } });
+    const unlock = h("button", { class: "btn primary", onclick: () => pass.value && show(pass.value) }, "Show");
+    const asking = h("div", { hidden: true }, pass, unlock);
+    const shown = h("input", { class: "field value", type: "text", readonly: true, autocomplete: "off", spellcheck: "false",
+      "aria-label": `Value of ${l.name}`, onfocus: (e) => e.target.select() });
+    const copy = h("button", { class: "btn", onclick: () => navigator.clipboard?.writeText(shown.value).then(() => toast("Copied"), () => toast("Select it and copy it")) }, "Copy");
+    const showing = h("div", { hidden: true }, shown, copy);
+    const hint = h("p", { class: "field-hint", style: "margin:0" });
+    const reveal = h("div", { class: "reveal", hidden: true }, asking, showing, hint);
+    let hideTimer = null;
+    const hide = () => {
+      clearTimeout(hideTimer); shown.value = ""; pass.value = "";
+      reveal.hidden = showing.hidden = asking.hidden = true; toggle.textContent = "Show";
+    };
+    const ask = (why) => {
+      reveal.hidden = asking.hidden = false; showing.hidden = true; toggle.textContent = "Hide";
+      hint.textContent = why ?? `Type your password to show ${l.name}. This device then shows logins without asking for 5 minutes.`;
+      pass.focus();
+    };
+    const show = async (password) => {
+      unlock.disabled = true;
+      try {
+        const r = await api("POST", `/api/logins/${l.name}/reveal`, password ? { password } : {});
+        S.revealUntil = r.unlockedUntil ?? 0;
+        pass.value = ""; shown.value = r.value;
+        reveal.hidden = showing.hidden = false; asking.hidden = true; toggle.textContent = "Hide";
+        hint.textContent = `Hidden again in ${REVEAL_SHOW_MS / 1000} seconds. The log notes that you showed it.`;
+        clearTimeout(hideTimer); hideTimer = setTimeout(hide, REVEAL_SHOW_MS);
+      } catch (e) {
+        if (e.data?.password) { S.revealUntil = 0; ask(password ? e.message : undefined); } else toast(e.message);
+        if (password) pass.select();
+      } finally { unlock.disabled = false; }
+    };
+    const toggle = h("button", { class: "btn", "aria-label": `Show the value of ${l.name}`, onclick: () => {
+      if (!reveal.hidden) return hide();
+      if (S.revealUntil > Date.now()) show(); else ask();
+    } }, "Show");
     return h("div", { class: "login-row" },
       h("code", { style: "font-size:13.5px;color:var(--ink)" }, l.name),
       h("div", { class: "row-actions" },
+        toggle,
         h("button", { class: "btn", onclick: () => { replace.hidden = !replace.hidden; if (!replace.hidden) value.focus(); } }, "Replace"),
         l.source === "vault" ? h("button", { class: "btn danger", onclick: () => confirm(`Delete ${l.name} from the vault?`) && act(() => api("DELETE", `/api/logins/${l.name}`), `${l.name} deleted`) }, "Delete") : null),
       h("div", { class: "desc" }, [l.site && hostOf(l.site), l.source === "stack" ? "from BROWSER_SECRETS in the stack's variables" : l.updatedAt && `saved ${whenOf(l.updatedAt)}`].filter(Boolean).join(" · ")),
@@ -1294,7 +1341,7 @@ async function openLoginsDrawer() {
         const agents = [...e.target.closest(".grants").querySelectorAll("input:checked")].map((b) => b.value);
         act(() => api("POST", `/api/logins/${l.name}/agents`, { agents }), agents.length ? `${l.name}: ${agents.map(labelOf).join(", ")}` : `No agent can use ${l.name}`);
       })] : "No agent has the browser yet"),
-      replace);
+      reveal, replace);
   };
   const name = h("input", { class: "field", maxlength: "64", autocomplete: "off", spellcheck: "false", placeholder: "e.g. VINTED_PASSWORD",
     oninput: (e) => { const x = e.target.value.toUpperCase().replace(/[^A-Z0-9_]/g, "_"); if (x !== e.target.value) e.target.value = x; } });
@@ -2659,7 +2706,7 @@ function connect() {
       loadState().catch(() => {}); // who is waiting changed: recolour their dots
     }
     if (/^task-(start|done|fail)$/.test(e.action) && S.messages.some((m) => m.tasks?.some((t) => t.id === e.details?.task))) reloadMessages().catch(() => {});
-    if (/^(login|site)-/.test(e.action)) {
+    if (/^(login|site)-/.test(e.action) && e.action !== "login-reveal") { // showing a value changes nothing (and a redraw would hide it)
       if (e.details?.request && (e.action === "login-save" || e.action === "login-dismiss")) setLoginStatus(e.details.request, e.action === "login-save" ? "saved" : "dismissed");
       if (e.action === "login-request" && !here) toast(`${labelOf(e.actor)} needs your ${hostOf(e.details?.site)} login. Open its chat to add it.`);
       loadLogins().then(() => { if (loginsOpen()) openLoginsDrawer(); });
