@@ -177,6 +177,10 @@ body.resizing .dock, body.resizing .main { pointer-events: none; }
 .compose-row textarea { flex: 1; resize: none; border: 1px solid var(--line); background: var(--surface-2); border-radius: 14px; padding: 10px 14px; max-height: 180px; min-height: 44px; line-height: 1.4; }
 .send { width: 44px; height: 44px; border-radius: 14px; border: 0; background: var(--cobalt); color: #fff; display: grid; place-items: center; flex: none; }
 .send:disabled { opacity: .45; cursor: default; }
+#mic[aria-pressed="true"] { background: var(--danger); color: #fff; }
+.dictate { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; color: var(--muted); font-size: 13.5px; --hue: var(--danger); }
+.dictate span { flex: 1; min-width: 0; }
+.dictate select { border: 1px solid var(--line); background: var(--surface-2); border-radius: 8px; padding: 4px 6px; max-width: 60%; flex: none; }
 
 /* @agent / slash-command suggestions */
 .composer-inner { position: relative; }
@@ -483,6 +487,11 @@ details.prompt pre { white-space: pre-wrap; background: var(--surface-2); border
       <div class="composer-inner">
         <div class="suggest" id="suggest" role="listbox" aria-label="Suggestions" hidden></div>
         <div class="attach-list" id="attach-list" hidden></div>
+        <div class="dictate" id="dictate" hidden>
+          <div class="dots" id="dictate-dots" aria-hidden="true"><i></i><i></i><i></i></div>
+          <span id="dictate-note" role="status"></span>
+          <select id="dictate-lang" aria-label="Language you speak"></select>
+        </div>
         <div class="compose-row">
           <button class="icon-btn" id="attach" title="Attach photos" aria-label="Attach photos">
             <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="15" rx="3"/><circle cx="9" cy="11" r="2"/><path d="m21 17-5-5-9 8"/></svg>
@@ -490,6 +499,9 @@ details.prompt pre { white-space: pre-wrap; background: var(--surface-2); border
           <input type="file" id="file" accept="image/*" multiple hidden>
           <label class="sr" for="text">Message</label>
           <textarea id="text" rows="1" placeholder="Message" aria-autocomplete="list" aria-controls="suggest"></textarea>
+          <button class="icon-btn" id="mic" type="button" title="Dictate" aria-label="Dictate" aria-pressed="false" hidden>
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>
+          </button>
           <button class="send" id="send" aria-label="Send" disabled>
             <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M3.4 20.4 21 12 3.4 3.6 3.3 10l12.7 2-12.7 2z"/></svg>
           </button>
@@ -648,7 +660,7 @@ const EFFORT_LABEL = { low: "Low", medium: "Medium", high: "High", xhigh: "Extra
 
 async function loadState() {
   const st = await api("GET", "/api/state");
-  Object.assign(S, { agents: st.agents, groups: st.groups, models: st.models, modelGroups: st.modelGroups, efforts: st.efforts, tools: st.tools, baseTools: st.baseTools ?? [], proposals: st.proposals, actions: st.actions ?? 0, waiting: new Set(st.waiting ?? []), devices: st.devices, vapidKey: st.vapidKey });
+  Object.assign(S, { agents: st.agents, groups: st.groups, models: st.models, modelGroups: st.modelGroups, efforts: st.efforts, tools: st.tools, baseTools: st.baseTools ?? [], proposals: st.proposals, actions: st.actions ?? 0, waiting: new Set(st.waiting ?? []), devices: st.devices, vapidKey: st.vapidKey, alert: st.alert });
   // live updates (SSE) win over the snapshot, which can lag a run by a moment
   S.running = new Set([...st.agents.filter((a) => a.running).map((a) => a.name), ...S.live]);
   renderBuild(st.build);
@@ -714,6 +726,7 @@ const previewOf = (m) => `${m.role === "human" ? "You: " : m.role === "agent" &&
 let openSeq = 0;
 async function open(view) {
   const seq = ++openSeq;
+  endDictation();
   S.view = view; S.messages = []; S.older = false; S.attachments = []; renderAttachments();
   $("#app").classList.add("in-chat");
   renderList(); renderHead();
@@ -918,7 +931,7 @@ async function send() {
   const text = $("#text").value.trim();
   if (!text && !S.attachments.length) return;
   const v = S.view;
-  closeSuggest();
+  closeSuggest(); endDictation();
   if (/^\/[a-z]/i.test(text)) return runCommand(text);
   $("#send").disabled = true;
   S.awaitReply = chatKey(v); // the view follows until the answer lands (set first: it can come before this call returns)
@@ -967,6 +980,7 @@ function helpText() {
   } else {
     out.push("", `# Talk to ${v.name}`, "Just type. You can also attach or paste photos.");
   }
+  if (SpeechRec) out.push("", "Tap the microphone to speak instead of typing: your words land in the message box, to check before you send.");
   if (v.kind === "agent") {
     out.push("", "Tap its name for what it can use, what it should ask you first about, its memory and its webhooks.",
       "When it stops mid-task for your OK (or needs you in its browser), a card appears here and in Approvals, with a notification.");
@@ -1074,6 +1088,78 @@ function renderAttachments() {
   el.hidden = !S.attachments.length;
   el.replaceChildren(...S.attachments.map((a, i) => h("figure", {}, h("img", { src: a.preview, alt: "Photo to send" }),
     h("button", { "aria-label": "Remove photo", onclick: () => { S.attachments.splice(i, 1); renderAttachments(); updateSend(); } }, "×"))));
+}
+
+// ---------------- dictation ----------------
+// The microphone writes what you say in the message box, and you send it: nothing goes to an agent by itself.
+// The browser does the recognition (Web Speech API), usually with its maker's online service: the audio never
+// comes to this server. Browsers without it (Firefox) don't get the button.
+const SpeechRec = window.SpeechRecognition ?? window.webkitSpeechRecognition;
+const SPEECH_LANGS = ["pt-PT", "pt-BR", "en-US", "en-GB", "es-ES", "fr-FR", "de-DE", "it-IT", "nl-NL"];
+const speechLang = () => pref.get("speechLang") || navigator.language || "en-US";
+let dict = null; // while listening: { rec, before, after, live, heard, error, stopping, again }
+
+function renderDictation(note = "", pickLang = false) {
+  const on = !!dict && !dict.stopping;
+  $("#mic").setAttribute("aria-pressed", String(on));
+  $("#mic").title = on ? "Stop dictating" : "Dictate";
+  $("#dictate").hidden = !on && !note;
+  $("#dictate-dots").hidden = !on || !dict.live;
+  $("#dictate-note").textContent = on ? (dict.live ? "Listening…" : "Starting the microphone…") : note;
+  $("#dictate-lang").hidden = !on && !pickLang;
+}
+function dictationError(code) {
+  switch (code) {
+    case "not-allowed": return "The microphone is blocked for this site. Allow it in the browser's site settings, then try again.";
+    case "service-not-allowed": return isIOS()
+      ? "This device doesn't allow dictation here. Turn on Dictation in Settings → General → Keyboard, open the chat in Safari, or use the microphone on the keyboard."
+      : "This browser doesn't allow speech recognition. Try Chrome, Edge or Safari.";
+    case "audio-capture": return "No microphone found.";
+    case "network": return "The browser's speech service didn't answer. Check the connection, or try Chrome, Edge or Safari.";
+    case "language-not-supported": return "This browser can't dictate in this language. Pick another one:";
+    case "no-speech": return "Didn't hear anything. Tap the microphone to try again.";
+    default: return code && code !== "aborted" ? `Dictation stopped (${code}).` : "";
+  }
+}
+function startDictation() {
+  endDictation();
+  if (!window.isSecureContext) return renderDictation("Browsers only allow the microphone on a secure address: open the chat over https:// (see the README), or at http://localhost on the computer running it.");
+  const t = $("#text"), rec = new SpeechRec();
+  // What you say goes where the caret is, between what was already written
+  const d = dict = { rec, before: t.value.slice(0, t.selectionStart), after: t.value.slice(t.selectionEnd) };
+  rec.lang = speechLang();
+  rec.interimResults = true;
+  rec.continuous = !/Android/.test(navigator.userAgent); // Chrome on Android repeats phrases in continuous mode: there it stops at a pause
+  rec.onstart = () => { d.live = true; if (dict === d) renderDictation(); }; // after you allowed the microphone
+  rec.onresult = (e) => {
+    if (dict !== d) return;
+    d.heard = true;
+    // All of it again each time: browsers disagree on which results are final and when
+    const said = [...e.results].map((r) => r[0].transcript.trim()).filter(Boolean).join(" ");
+    const head = d.before + (said && /\S$/.test(d.before) ? " " : "") + said;
+    t.value = head + (said && /^\S/.test(d.after) ? " " : "") + d.after;
+    t.setSelectionRange(head.length, head.length);
+    autosize(); updateSend();
+    if (!d.after) t.scrollTop = t.scrollHeight;
+  };
+  rec.onerror = (e) => { if (e.error !== "no-speech" || !d.heard) d.error = e.error; }; // silence after your last words is just the end
+  rec.onend = () => {
+    if (dict !== d) return;
+    dict = null;
+    if (d.again) return startDictation();
+    renderDictation(dictationError(d.error), d.error === "language-not-supported");
+  };
+  try { rec.start(); } catch (e) { dict = null; return renderDictation(`Couldn't start dictation: ${e.message}`); }
+  renderDictation();
+  if (matchMedia("(pointer: fine)").matches) t.focus(); // Enter sends; on a phone this would open the keyboard
+}
+// The microphone again: stop listening, and still take the last words when they come.
+function stopDictation() { dict.stopping = true; dict.rec.stop(); renderDictation(); }
+// Now, keeping what's in the box: you sent it, typed, or left the chat.
+function endDictation() {
+  const d = dict; dict = null;
+  try { d?.rec.abort(); } catch { /* already over */ }
+  renderDictation();
 }
 
 // ---------------- suggestions under a reply ----------------
@@ -1924,7 +2010,7 @@ const agentId = (name) => name.normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerC
 // A drawer on the right: header (optional Back, title, Close), scrolling body, optional footer.
 function showDrawer({ label, title, back, body, foot, focus, wide = false }) {
   const root = $("#drawer-root");
-  const close = () => root.replaceChildren();
+  const close = () => { S.newAlert = null; root.replaceChildren(); };
   root.replaceChildren(h("div", { class: "scrim", onclick: close }),
     h("aside", { class: `drawer${wide ? " wide" : ""}`, role: "dialog", "aria-label": label },
       h("div", { class: "drawer-head" },
@@ -2340,14 +2426,75 @@ function thisDeviceCard(pair, rerender) {
       h("div", { style: "display:flex;gap:8px;margin-top:8px" }, code, h("button", { class: "btn", onclick: (e) => run(e.target, { pair: code.value }) }, "Pair"))));
 }
 
+// Critical alerts: Home Assistant's iPhone app rings even on silent, when an agent has waited a while for you (alerts.mjs).
+// S.newAlert: the webhook's id just made, until the drawer closes. It's the key to it, and nothing shows it again.
+const alertAutomation = (webhook) => `alias: Agents critical alert
+mode: queued
+triggers:
+  - trigger: webhook
+    webhook_id: ${webhook}
+    allowed_methods: [POST]
+    local_only: true
+actions:
+  - action: notify.mobile_app_YOUR_IPHONE
+    data:
+      title: "{{ trigger.json.title }}"
+      message: "{{ trigger.json.message }}"
+      data:
+        url: "{{ trigger.json.url }}"
+        push:
+          sound:
+            name: default
+            critical: 1
+            volume: 1.0
+`;
+function alertCard() {
+  const a = S.alert;
+  const act = async (btn, fn, done) => {
+    btn.disabled = true;
+    try { await fn(); toast(done); } catch (e) { toast(e.message); }
+    await loadState().catch(() => {}); openDevicesDrawer({ toAlerts: true });
+  };
+  const what = "Your iPhone rings, even on silent or in Do Not Disturb, when an agent has waited 2 minutes for your answer. At most once every 10 minutes, through the Home Assistant app.";
+  if (!a) {
+    const address = h("input", { class: "field", id: "alert-address", autocomplete: "off", autocapitalize: "off", spellcheck: "false", inputmode: "url", placeholder: "192.168.1.50:8123",
+      onkeydown: (e) => { if (e.key === "Enter") on.click(); } });
+    const on = h("button", { class: "btn primary", onclick: (e) => address.value.trim() ? act(e.target, async () => {
+      S.newAlert = (await api("PUT", "/api/alert", { address: address.value, link: location.origin })).webhook;
+    }, "Now add the automation to Home Assistant") : address.focus() }, "Set up");
+    return h("div", { class: "card", tabindex: "-1", style: "outline:none" }, h("h3", {}, "Critical alerts"), h("div", { class: "by" }, what),
+      h("h4", {}, h("label", { for: "alert-address" }, "Home Assistant's address")), address,
+      h("p", { class: "field-hint" }, "Its IP and port on your network. Only this server's LAN gateway can call it: no agent gets access."),
+      h("div", { class: "actions", style: "margin-top:12px" }, on));
+  }
+  const yaml = S.newAlert ? alertAutomation(S.newAlert) : null;
+  return h("div", { class: "card", tabindex: "-1", style: `outline:none;border-left-color:var(${a.lastError ? "--amber" : "--cobalt"})` },
+    h("h3", {}, "Critical alerts"), h("div", { class: "by" }, what),
+    yaml ? h("div", {},
+      h("p", {}, "In Home Assistant: Settings → Automations → Create automation → ⋮ → Edit in YAML. Paste this, and put your iPhone's own notify action in place of ", h("code", {}, "YOUR_IPHONE"), "."),
+      h("pre", {}, yaml),
+      h("div", { class: "actions", style: "margin-top:8px" }, h("button", { class: "btn sm", onclick: () => navigator.clipboard?.writeText(yaml).then(() => toast("Copied"), () => toast("Select it and copy it")) }, "Copy")),
+      h("p", { class: "field-hint", style: "margin-bottom:12px" }, "Shown only now: the webhook id is the key. Lost it? Turn alerts off and set them up again.")) : null,
+    h("dl", { class: "facts" },
+      h("dt", {}, "Address"), h("dd", {}, `${a.tls ? "https" : "http"}://${a.host}:${a.port}`),
+      h("dt", {}, "Last sent"), h("dd", {}, a.lastSentAt ? `${whenOf(a.lastSentAt)}${a.lastError ? `: failed, ${a.lastError}` : ""}` : "Never")),
+    h("p", { class: "field-hint" }, "Send a test and check that the phone rings: Home Assistant answers the same with or without the automation."),
+    h("div", { class: "actions", style: "flex-wrap:wrap;margin-top:12px" },
+      h("button", { class: "btn danger", style: "margin-right:auto", onclick: (e) => confirm("Turn critical alerts off?") && act(e.target, async () => {
+        await api("DELETE", "/api/alert"); S.newAlert = null;
+      }, "Critical alerts are off. You can delete the automation in Home Assistant") }, "Turn off"),
+      h("button", { class: "btn", onclick: (e) => act(e.target, () => api("POST", "/api/alert/test"), "Sent to Home Assistant: your iPhone should ring") }, "Send test")));
+}
+
 const devicesOpen = () => !!$('#drawer-root .drawer[aria-label="Push notifications"]');
-function openDevicesDrawer({ pair = null } = {}) {
+function openDevicesDrawer({ pair = null, toAlerts = false } = {}) {
   const rerender = () => openDevicesDrawer();
-  const list = S.devices ?? [];
-  showDrawer({ label: "Push notifications", title: h("div", { class: "drawer-title" }, "Push notifications"), body: [
+  const list = S.devices ?? [], alerts = alertCard();
+  showDrawer({ label: "Push notifications", focus: toAlerts ? alerts : undefined, title: h("div", { class: "drawer-title" }, "Push notifications"), body: [
     h("p", { style: "margin:0;color:var(--muted)" }, "Confirmed devices get a notification with the result whenever an agent finishes, however it was started. They're the browser's own notifications: no app or account needed."),
     thisDeviceCard(pair, rerender),
     ...list.map((d) => deviceCard(d, rerender)),
+    alerts,
     h("p", { class: "field-hint", style: "margin:0" }, "To add another phone or computer, open the chat on it and tap the bell there. From the server: ",
       h("code", {}, "agents devices add <name>"), " gives a pairing code."),
   ] });
@@ -2729,6 +2876,7 @@ window.addEventListener("online", wake);
 const autosize = () => { const t = $("#text"); t.style.height = "auto"; t.style.height = `${Math.min(t.scrollHeight, 180)}px`; };
 const updateSend = () => { $("#send").disabled = !$("#text").value.trim() && !S.attachments.length; };
 $("#text").addEventListener("input", (e) => {
+  endDictation(); // typing takes over
   // A message starting with "/" is a command: move it into the floating command box.
   if (e.target.value.startsWith("/") && (S.view?.kind === "agent" || S.view?.kind === "group")) {
     const v = e.target.value; e.target.value = ""; autosize(); updateSend(); return openCmd(v, "chat");
@@ -2763,6 +2911,19 @@ $("#send").addEventListener("click", send);
   $("#scroll").addEventListener("touchmove", (e) => { if (e.touches[0].clientY > touchY + 10) away(); }, { passive: true });
   $("#stream").addEventListener("load", (e) => { if (e.target.tagName === "IMG" && awaitingHere()) scrollDown(); }, true);
 }
+if (SpeechRec) {
+  const names = new Intl.DisplayNames(["en"], { type: "language" }), sel = $("#dictate-lang");
+  const nameOf = (l) => { try { return names.of(l); } catch { return l; } }; // some systems list odd codes ("en-US@posix")
+  sel.append(...[...new Set([speechLang(), ...(navigator.languages ?? []), ...SPEECH_LANGS])].map((l) => h("option", { value: l }, nameOf(l))));
+  sel.value = speechLang();
+  sel.addEventListener("change", () => {
+    pref.set("speechLang", sel.value);
+    if (dict) { dict.again = true; dict.rec.stop(); } else startDictation(); // it starts again in that language once this one ends
+  });
+  $("#mic").hidden = false;
+  $("#mic").addEventListener("click", () => (dict && !dict.stopping ? stopDictation() : startDictation()));
+  document.addEventListener("visibilitychange", () => { if (document.hidden && dict) endDictation(); }); // never listens in the background
+}
 $("#attach").addEventListener("click", () => $("#file").click());
 $("#file").addEventListener("change", (e) => { addFiles(e.target.files); e.target.value = ""; });
 $("#text").addEventListener("paste", (e) => { const f = [...e.clipboardData.files].filter((x) => x.type.startsWith("image/")); if (f.length && S.view?.kind === "agent") { e.preventDefault(); addFiles(f); } });
@@ -2771,11 +2932,11 @@ $("#q").addEventListener("input", (e) => {
   S.filter = e.target.value; renderList();
 });
 $("#q").addEventListener("keydown", (e) => { if (e.key === "Escape" && e.target.value) { e.preventDefault(); e.stopPropagation(); e.target.value = S.filter = ""; renderList(); } });
-document.addEventListener("keydown", (e) => { if (e.key === "Escape") { S.newHook = null; $("#drawer-root").replaceChildren(); } });
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") { S.newHook = S.newAlert = null; $("#drawer-root").replaceChildren(); } });
 
 // ---------------- boot ----------------
 function showLogin() {
-  $("#app").hidden = true; $("#login").hidden = false; es?.close(); clearTimeout(retryTimer);
+  $("#app").hidden = true; $("#login").hidden = false; es?.close(); clearTimeout(retryTimer); endDictation();
   // Scanned another device's code before signing in here: say what happens after.
   if (/^#approve=/.test(location.hash)) $("#login-form p").textContent = "Sign in here first, then approve the other device.";
   setTimeout(() => $("#pw").focus(), 0);

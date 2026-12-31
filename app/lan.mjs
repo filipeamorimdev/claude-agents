@@ -31,6 +31,8 @@
 //   - its control API (targets, grants, credentials, tokens) answers only calls signed by the app (control.mjs);
 //     it never returns a credential
 //
+//   - critical alerts (alerts.mjs): one webhook on Home Assistant that only the app can have called, from here. Its
+//     address is opened in the firewall like a target's, but it's nobody's target: no agent reaches it through this.
 // Also the shared rules (targets, presets) and the client the app uses (lanClient).
 
 import http from "node:http";
@@ -122,7 +124,7 @@ export function lanClient(url = process.env.LAN_URL || `http://lan:${LAN_PORT}`)
   const host = new URL(url).hostname;
   return {
     /** { targets: [{ id, name, host, port, mode, tls, preset, note, credential: { header } | null }], grants: { agent: { target: mode } },
-     *    browser: { agent: [target] } } */
+     *    browser: { agent: [target] }, alert: { host, port, tls } | null } */
     state: () => call("GET", "/_control/state"),
     saveTarget: (t) => call("PUT", `/_control/targets/${t.id}`, t),
     removeTarget: (id) => call("DELETE", `/_control/targets/${id}`),
@@ -143,11 +145,52 @@ export function lanClient(url = process.env.LAN_URL || `http://lan:${LAN_PORT}`)
       return r.token ? { proxy: `http://${agent}:${r.token}@${host}:${LAN_PORT}`, token: r.token, targets: r.targets } : null;
     },
     close: (token) => call("DELETE", `/_control/tokens/${token}`).catch(() => {}),
+    /** Critical alerts go to Home Assistant at this address, on a new webhook: { alert, webhook }, its id only this once. */
+    setAlert: ({ host, port, tls }) => call("PUT", "/_control/alert", { host, port, tls }),
+    removeAlert: () => call("DELETE", "/_control/alert"),
+    sendAlert: ({ title, message, url }) => call("POST", "/_control/alert", { title, message, url }),
   };
 }
 
 /** What `mode` an agent gets on a target: the lowest of the target's, the grant's and the token's cap. */
 const lower = (...modes) => (modes.includes("read") ? "read" : "full");
+
+/** The target `lan-ssh <want>` means, among these: its id, its IP:port, or its IP. */
+export const sshTarget = (targets, want) => targets.find((x) => x.id === want || `${x.host}:${x.port}` === want)
+  ?? targets.filter((x) => x.host === want).find((x) => x.ssh || x.port === 22) ?? targets.find((x) => x.host === want && x.mode === "full");
+
+/**
+ * Which of an agent's targets a command names, for the human's approval card: { targets, open }. The devices of its
+ * lan-ssh calls, and every target whose address is in the text (also one a device is told to connect to). `open`: a
+ * lan-ssh device is only known as the command runs (a variable), so it may reach others. It only reads the text: a
+ * script can reach any target granted to the agent, and what enforces access is the gateway, never this.
+ */
+export function commandTargets(command, targets) {
+  const text = String(command ?? ""), found = new Set();
+  let open = false;
+  const ws = text.split(/[\s'"`;|&()<>]+/);
+  ws.forEach((w, i) => {
+    if (!/(^|\/)lan-ssh$/.test(w)) return;
+    let j = i + 1;
+    while (ws[j]?.startsWith("-")) {
+      if (ws[j] === "--") { j++; break; }
+      j += ws[j].includes("=") ? 1 : 2; // each lan-ssh option takes a value (bin/lan-ssh.mjs)
+    }
+    const target = sshTarget(targets, ws[j] ?? "");
+    if (target) found.add(target);
+    else if (/[$*?]/.test(ws[j] ?? "") || !ws[j]) open = true;
+  });
+  // An address: with its port (10.0.0.5:8123, lan-connect 10.0.0.5 22), the one its scheme means, or the whole machine
+  for (const m of text.matchAll(/(?:\b(https?):\/\/(?:[^\s/@'"]*@)?)?(?<![\d.])(\d{1,3}(?:\.\d{1,3}){3})(?!\.?\d)(?::(\d+)|\s+(\d+)(?![\w.]))?/g)) {
+    const [, scheme, host, colon, spaced] = m;
+    const here = targets.filter((t) => t.host === host);
+    const at = (port) => here.filter((t) => t.port === Number(port));
+    const exact = colon ? at(colon) : scheme ? at(scheme === "https" ? 443 : 80) : spaced ? at(spaced) : [];
+    const ssh = here.filter((t) => t.port === 22);
+    for (const t of exact.length ? exact : colon || scheme ? [] : ssh.length ? ssh : here) found.add(t);
+  }
+  return { targets: targets.filter((t) => found.has(t)), open };
+}
 
 // ---------- the gateway (only when run as the container's command) ----------
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
@@ -171,7 +214,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     return Buffer.concat([d.update(Buffer.from(data, "base64")), d.final()]).toString("utf8");
   };
 
-  /** { targets: { id: target + credential? { header, format, sealed } }, grants: { agent: { id: mode } }, browser: { agent: [id] } } */
+  /** { targets: { id: target + credential? { header, format, sealed } }, grants: { agent: { id: mode } }, browser: { agent: [id] },
+   *    alert?: { host, port, tls, sealed } } */
   const db = existsSync(STORE) ? JSON.parse(readFileSync(STORE, "utf8")) : { targets: {}, grants: {} };
   db.browser ??= {};
   /** The browser container, on its own network with this gateway: the only caller that may use a browser grant. */
@@ -295,9 +339,9 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   /** What each agent's browser may open: { agent: [{ host, port, tls, mode }] }. Names and addresses only. */
   const browserReach = () => Object.fromEntries(Object.keys(db.grants).map((agent) => [agent,
     reach(agent).map(({ host, port, tls, mode }) => ({ host, port, tls: !!tls, mode }))]).filter(([, l]) => l.length));
-  /** host:port pairs the firewall must open for this container: every target granted to at least one agent. */
+  /** host:port pairs the firewall must open for this container: every target granted to at least one agent, and the alerts' address. */
   const allowList = () => [...new Set(Object.values(db.grants).flatMap((g) => Object.keys(g)).filter((id) => db.targets[id])
-    .map((id) => `${db.targets[id].host}:${db.targets[id].port}`))].sort();
+    .map((id) => db.targets[id]).concat(db.alert ?? []).map((t) => `${t.host}:${t.port}`))].sort();
   const credentialValue = (t) => {
     const c = t.credential;
     if (!c) return null;
@@ -314,6 +358,19 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     req.on("error", reject);
   });
 
+  // ---------- critical alerts: one webhook on Home Assistant ----------
+  const publicAlert = () => (db.alert ? { host: db.alert.host, port: db.alert.port, tls: db.alert.tls } : null);
+  /** Call it with this JSON. Resolves with the HTTP status. */
+  const callAlert = (body) => new Promise((resolve, reject) => {
+    const { host, port, tls, sealed } = db.alert, raw = JSON.stringify(body);
+    const up = (tls ? https : http).request({ host, port, method: "POST", path: `/api/webhook/${unseal("alert", sealed)}`,
+      headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(raw) },
+      ...(tls ? { rejectUnauthorized: false, servername: undefined } : {}), timeout: 4000 }, (r) => { r.resume(); resolve(r.statusCode ?? 0); });
+    up.on("timeout", () => up.destroy(new Error("no answer in time")));
+    up.on("error", reject);
+    up.end(raw);
+  });
+
   // ---------- control API: the app only, signed ----------
   async function control(req, res, url) {
     const raw = await readRaw(req);
@@ -323,7 +380,29 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     const p = url.pathname.slice("/_control".length);
     let m;
     if (req.method === "GET" && p === "/state") {
-      return send(res, 200, { targets: Object.values(db.targets).map(publicTarget).sort((a, b) => a.name.localeCompare(b.name)), grants: db.grants, browser: db.browser });
+      return send(res, 200, { targets: Object.values(db.targets).map(publicTarget).sort((a, b) => a.name.localeCompare(b.name)), grants: db.grants, browser: db.browser, alert: publicAlert() });
+    }
+    if (p === "/alert" && req.method === "PUT") {
+      const { errors, target } = validateTarget({ ...body, id: "alert" });
+      if (errors.length) fail(400, errors.join("; "));
+      const webhook = `agents-${crypto.randomBytes(24).toString("base64url")}`;
+      db.alert = { host: target.host, port: target.port, tls: target.tls, sealed: seal("alert", webhook) };
+      persist(); log(`critical alerts go to ${target.host}:${target.port}`);
+      return send(res, 200, { alert: publicAlert(), webhook });
+    }
+    if (p === "/alert" && req.method === "DELETE") {
+      delete db.alert; persist(); log("critical alerts turned off");
+      return send(res, 200, { ok: true });
+    }
+    if (p === "/alert" && req.method === "POST") {
+      if (!db.alert) fail(404, "Critical alerts aren't set up on the LAN gateway: set them up again");
+      const line = (s, n) => String(s ?? "").replace(/\s+/g, " ").trim().slice(0, n);
+      const where = `Home Assistant (${db.alert.host}:${db.alert.port})`;
+      let status;
+      try { status = await callAlert({ title: line(body.title, 100), message: line(body.message, 200), url: line(body.url, 500) }); }
+      catch (e) { log(`critical alert failed: ${e.message}`); return send(res, 502, { error: `Can't reach ${where}: ${e.message}` }); }
+      log(`critical alert sent → ${status}`);
+      return status >= 200 && status < 300 ? send(res, 200, { ok: true }) : send(res, 502, { error: `${where} answered ${status}` });
     }
     if (req.method === "GET" && (m = p.match(/^\/agents\/([a-z0-9-]+)$/))) {
       return send(res, 200, { targets: reach(m[1]).map(publicTarget) });
@@ -523,8 +602,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     if (sudoName && !LOGIN_RE.test(sudoName)) return send(res, 400, { error: "--sudo takes a login's NAME, e.g. ROUTER_PASSWORD" });
     if (userWanted && !SSH_USER_RE.test(userWanted)) return send(res, 400, { error: "-l takes a user name, e.g. admin" });
     const all = reach(t.agent, t.cap);
-    const target = all.find((x) => x.id === want || `${x.host}:${x.port}` === want)
-      ?? all.filter((x) => x.host === want).find((x) => x.ssh || x.port === 22) ?? all.find((x) => x.host === want && x.mode === "full");
+    const target = sshTarget(all, want);
     if (!target) { log(`${t.agent}: refused ssh to ${want.slice(0, 60)} (not one of its targets)`); return send(res, 403, { error: `${want} isn't one of ${t.agent}'s devices` }); }
     if (target.mode !== "full") { log(`${t.agent}: refused ssh to ${target.id} (read-only)`); return send(res, 403, { error: `${target.name} is read-only for ${t.agent}: ssh needs full access` }); }
     // A password from the vault: asked for by name, or the only one there is when the target has no key.

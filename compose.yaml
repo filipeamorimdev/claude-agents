@@ -45,7 +45,7 @@
 #   BROWSER_SECCOMP (unconfined) lets Chromium start its own sandbox (it needs user namespaces); "builtin" turns it off
 #
 # Agent and MCP server config lives in DATA_DIR/config (created with defaults on first start).
-# For https (phones need it for push notifications) put cert.pem and key.pem in DATA_DIR/config/tls.
+# For https (needed for push notifications and the microphone) put cert.pem and key.pem in DATA_DIR/config/tls.
 
 x-hardening: &hardening
   cap_drop: [ALL]

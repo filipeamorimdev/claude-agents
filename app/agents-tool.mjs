@@ -33,7 +33,7 @@ import { z } from "zod";
 import { validateAgent, validateProfile, GRANTABLE_BUILTINS, HUMAN_ONLY_TOOLS, BASE_TOOLS, LIMITS, EFFORTS, MEMORY_TEXT_MAX, SHELL_TOOL, AUTO_APPROVED, diff } from "./store.mjs";
 import { COMMAND_MAX, TIMEOUT_DEFAULT, TIMEOUT_MAX } from "./shell.mjs";
 import { LOGIN_NAME_RE, siteAllowed, siteRule, deviceOf, loginSite } from "./logins.mjs";
-import { validateTarget, TARGET_ID_RE } from "./lan.mjs";
+import { validateTarget, commandTargets, TARGET_ID_RE } from "./lan.mjs";
 
 /** Marks an approval request that asks for a device on the human's network (request_network_access), for the UI. */
 export const LAN_TOOL = "LAN";
@@ -410,9 +410,15 @@ export function makeSelfHandlers(ctx) {
       if (auto?.bash && targets.length && /\blan(-ssh|-connect)?\b/.test(cmd)) auto = null;
       const byRule = auto;
       const lanCap = byRule ? byRule.lan : "full";
-      const lanNote = targets.length
-        ? (lanCap === "none" ? "none (what lets it run without asking gives no LAN access)" : `${reachLine(targets.map((t) => ({ ...t, mode: lanCap === "read" ? "read" : t.mode })))}, with \`lan <command>\``)
-        : "none";
+      const capped = (t) => ({ ...t, mode: lanCap === "read" ? "read" : t.mode });
+      // Only the devices the command names: the whole list of what the agent may reach buries them (network_access has it)
+      const named = commandTargets(cmd, targets);
+      const devices = `${targets.length} device${targets.length === 1 ? "" : "s"}`;
+      const lanNote = !targets.length ? "none"
+        : lanCap === "none" ? "none (what lets it run without asking gives no LAN access)"
+        : named.open ? `${named.targets.length ? `${reachLine(named.targets.map(capped))}, and maybe others: ` : ""}it picks a device as it runs, from the ${devices} ${caller} may reach`
+        : named.targets.length ? reachLine(named.targets.map(capped))
+        : `no device named in the command (${caller} may reach ${devices})`;
       const brief = String(context ?? "").replace(/\s+/g, " ").trim();
       const header = `Command:\n${cmd}\n\nWhy: ${why}${brief ? `\nWhere it got to: ${brief}` : ""}\nAgent: ${caller}\nWhere: the command sandbox, in ${caller}'s folder, for at most ${seconds}s\nYour network: ${lanNote}`;
       let answered, by;

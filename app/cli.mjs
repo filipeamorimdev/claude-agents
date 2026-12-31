@@ -299,7 +299,8 @@ try {
       break;
     }
     case "lan": {
-      const { targets, grants } = await lanClient().state();
+      const { targets, grants, alert } = await lanClient().state();
+      if (alert) console.log(`Critical alerts go to Home Assistant at ${alert.host}:${alert.port} (no agent can reach it through that).`);
       if (!targets.length) { console.log("No devices: no agent can reach your network. Add them in the chat (house icon)."); break; }
       for (const t of targets) {
         const who = Object.entries(grants).filter(([, g]) => g[t.id]).map(([a, g]) => `${a} (${g[t.id] === "full" && t.mode === "full" ? "full" : "read-only"})`);

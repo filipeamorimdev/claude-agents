@@ -43,6 +43,10 @@ export function describeEvent(e) {
       return `push device "${d.device}" turned notifications off; turn them on again on that device`;
     case "device-remove":
       return `${e.actor} removed push device "${d.device}"`;
+    case "alert-on":
+      return `${e.actor} turned on critical alerts through Home Assistant (${d.host}:${d.port})`;
+    case "alert-off":
+      return `${e.actor} turned off critical alerts`;
     case "qr-signin":
       return `${e.actor} signed in a new device with a QR code (${d.how === "invite" ? "it scanned a signed-in screen" : "a signed-in device approved it"})${d.device ? `: ${one(d.device, 120)}` : ""}`;
     case "login-request":

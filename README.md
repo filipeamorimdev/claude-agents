@@ -120,6 +120,11 @@ docker compose up -d
 Open `http://<server-ip>:8090` and sign in.
 
 - **Chat with an agent:** every message uses the model and effort set in the agent's details (tap its name to change them).
+- **Speak instead of typing:** tap the microphone next to the message box and talk; tap it again to stop. Your words
+  appear in the box, so you can check them before you send: nothing goes to an agent by itself. Pick the language
+  you speak while it listens (kept on that device). Needs [https](#https) (or `http://localhost`) and Chrome, Edge
+  or Safari. The browser does the recognition, usually with its maker's online service (Google, Microsoft or Apple),
+  so that company may get the audio; this server never does.
 - **Create an agent or a group:** tap the button next to "Agents" and pick **Agent** or **Group**.
   A new agent gets a random name (change it if you like); write what it should do, pick what it can
   use and tap **Save**. Or ask `agent-architect` to design one, then tap **Approve** under its reply
@@ -144,7 +149,7 @@ Open `http://<server-ip>:8090` and sign in.
   it, tap **run N** to see one run, tap an entry for all of it. (`agents log` shows the same; tool calls
   and changes are also in `docker logs`.)
 - **Terminal commands:** every agent can ask to run a command (`run_command`). You see the exact command,
-  the agent, its reason and what it could reach on your network in the chat (and in Approvals, with a push
+  the agent, its reason and which of your devices it names, in the chat (and in Approvals, with a push
   notification) and tap **Run it**, **Always allow this command** or **Deny**. No answer in time is a no.
   Commands run in the **command sandbox**, a separate container (`claude-agents-shell`) that has only the
   agents' workspace folders, the internet and a few tools (`curl`, `jq`, `dig`, `ping`, `nc`, `ssh`): no
@@ -210,15 +215,39 @@ docker exec claude-agents agents devices test phone
 docker exec claude-agents agents devices remove phone
 ```
 
-**https:** browsers only allow notifications on a secure address (or `http://localhost` on the same
+Notifications are end-to-end encrypted to each device, then delivered by its browser's push service
+(Apple, Google or Mozilla), which can't read them. If a device turns notifications off, it shows as
+disconnected: turn them on again there.
+
+### Critical alerts on an iPhone
+
+The notifications above stay quiet when the phone is on silent or in Do Not Disturb. iOS lets only apps approved by
+Apple ring through that, and [Home Assistant's app](https://companion.home-assistant.io/docs/notifications/critical-notifications)
+is one, so if you use it, it can ring for you when an agent is stuck waiting. Off until you set it up:
+
+1. In the chat, tap the bell → **Critical alerts**, type Home Assistant's IP and port (`192.168.1.50:8123`) and tap
+   **Set up**. You get an automation to paste, shown only once.
+2. In Home Assistant: **Settings → Automations → Create automation → ⋮ → Edit in YAML**. Paste it and replace
+   `notify.mobile_app_YOUR_IPHONE` with your iPhone's notify action.
+3. On the iPhone, allow **Critical Alerts** for Home Assistant (Settings → Notifications → Home Assistant).
+4. Back in the chat, tap **Send test** and check that the phone rings. Home Assistant answers the same with or without
+   the automation, so only the phone tells you that it works.
+
+It rings when an agent has waited 2 minutes for your answer (an OK, a key, its browser), so not while you're there
+answering, and at most once every 10 minutes for all agents. Finished and failed runs never ring, and agents have no
+tool to ring you. The alert has the agent's name and a link to its chat, nothing about the request: unlike the
+notifications above, it isn't end-to-end encrypted.
+
+No `FIREWALL_ALLOW` needed: the [LAN gateway](#home-network) makes the call, and the firewall opens that one IP and port
+for it alone. It gives no agent access to Home Assistant. The webhook's id is kept encrypted in `DATA_DIR/lan`.
+
+### https
+
+Browsers only allow notifications and the microphone on a secure address (or `http://localhost` on the same
 computer). Either put a certificate your devices trust in `DATA_DIR/config/tls/` as `cert.pem` and
 `key.pem` and redeploy (the chat then serves https on the same port; e.g. `tailscale cert` or
 [mkcert](https://github.com/FiloSottile/mkcert) with its root installed on the phone), or put the chat
 behind a reverse proxy or `tailscale serve` that does https.
-
-Notifications are end-to-end encrypted to each device, then delivered by its browser's push service
-(Apple, Google or Mozilla), which can't read them. If a device turns notifications off, it shows as
-disconnected: turn them on again there.
 
 ## Webhooks
 

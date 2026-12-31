@@ -32,6 +32,7 @@ import path from "node:path";
 import { createAgentsServer, createSelfServer } from "./agents-tool.mjs";
 import { runCodex } from "./codex.mjs";
 import { notifyRun, notifyAction } from "./notify.mjs";
+import { alertWatch } from "./alerts.mjs";
 import { createTasks } from "./tasks.mjs";
 import { turnsFor, providerOf, ruleFor, WRITE_TOOL_NAMES } from "./store.mjs";
 import { vaultClient, usesLogins, AGENT_HEADER } from "./logins.mjs";
@@ -191,9 +192,12 @@ export function createEngine({ store, registry, dataDir, tz, log = console.log }
     pending.add(sent);
     log(name, `waiting for the human: ${title}`);
     const until = Date.parse(store.action(id).expiresAt);
+    const ring = alertWatch(store, lan, { agent: name, until }, log); // still no answer in a while: a critical alert, if you set them up
     for (;;) {
       const r = store.action(id);
       if (r.status !== "open") return r;
+      const rang = ring()?.finally(() => pending.delete(rang));
+      if (rang) pending.add(rang);
       if (Date.now() >= until || signal?.aborted) {
         try { return store.decideAction(id, "expired", "system"); } catch { continue; } // answered just now
       }

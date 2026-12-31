@@ -18,6 +18,7 @@ import { codexReady } from "./codex.mjs";
 import { describeEvent } from "./events.mjs";
 import { purgeLogs } from "./engine.mjs";
 import { vapidKeys, connect, validateSubscription, sendCode, checkCode, testDevice, deviceView } from "./notify.mjs";
+import { alertView, saveAlert, removeAlert, testAlert } from "./alerts.mjs";
 import { iconPng } from "./icon.mjs";
 import { siteRule, siteAllowed, waitUntilUp, usesLogins, AGENT_NAME_RE, deviceOf, vaultReveal } from "./logins.mjs";
 import { PRESETS, TARGET_ID_RE, LAN_MODES, validateTarget } from "./lan.mjs";
@@ -348,6 +349,7 @@ export function startUi({ store, engine, dataDir, bus, port, password, log, tls 
       efforts: Object.fromEntries(Object.keys(EFFORTS).map((k) => [k, turnsFor(k)])),
       devices: store.devices().map(deviceView),
       vapidKey: vapidKeys(store).publicKey,
+      alert: alertView(store),
       build: BUILD,
     });
   });
@@ -1089,6 +1091,21 @@ export function startUi({ store, engine, dataDir, bus, port, password, log, tls 
     device(name);
     store.removeDevice(name, "human (ui)");
     send(res, 200, { ok: true });
+  });
+
+  // Critical alerts through Home Assistant (alerts.mjs). The webhook's id is in this one answer, for the automation.
+  route("PUT", "/api/alert", async (req, res) => {
+    const { address = "", link = "" } = await json(req);
+    const webhook = await saveAlert(store, engine.lan, { address: String(address), link: String(link) }, "human (ui)");
+    send(res, 200, { webhook, alert: alertView(store) });
+  });
+  route("DELETE", "/api/alert", async (req, res) => {
+    await removeAlert(store, engine.lan, "human (ui)");
+    send(res, 200, { ok: true });
+  });
+  route("POST", "/api/alert/test", async (req, res) => {
+    await testAlert(store, engine.lan);
+    send(res, 200, { alert: alertView(store) });
   });
 
   route("GET", "/api/stream", (req, res) => {
